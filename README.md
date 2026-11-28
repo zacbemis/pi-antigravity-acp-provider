@@ -117,6 +117,19 @@ pi.events.emit("antigravity-acp:quota:request", { reply: (result) => { /* { ok: 
 `AntigravityQuotaSnapshot` is exported from `extensions/index.ts`:
 `{ at: number; groups: { displayName: string; buckets: { window: string; remainingFraction: number; resetTime?: string }[] }[] }`.
 
+### Error diagnostics
+
+A turn that fails with a provider error also carries one entry in the assistant message's `diagnostics`, so hosts and extensions can branch on fields instead of parsing `errorMessage`:
+
+```ts
+{ type: "antigravity-acp:error", timestamp, error: { name, message, code }, details? }
+```
+
+`error.code` is one of `auth`, `model`, `protocol`, `quota`, `spawn`, `timeout`, `process_exit`, `invalid_input` or `aborted`. Quota errors add `details`:
+
+- Account quota exhausted: `{ reason: "account_exhausted", model, resetAt? }`, with `resetAt` as an ISO 8601 time.
+- Persistent 429 `RESOURCE_EXHAUSTED`: `{ reason: "rate_limited", retries, nextRetryMs? }`.
+
 ## Reliability & diagnostics
 
 - **Early lifecycle & debug logs:** Valid requests emit Pi's `start` event before setup begins. Set `PI_ANTIGRAVITY_ACP_DEBUG=1` to write private, bounded JSONL phase/timing metadata logs under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/debug/` (paths are listed in `status`/`doctor`). See [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md).
