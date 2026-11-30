@@ -8,5 +8,6 @@ export const PERMISSION_TOOL_NAME = "antigravity_acp_permission";
 export const QUESTION_TOOL_NAME = "antigravity_acp_question";
 export const PERMISSION_RESULT_KIND = "pi-antigravity-acp-permission-v1";
 export const QUOTA_REQUEST_CHANNEL = "antigravity-acp:quota:request";
+export const ERROR_DIAGNOSTIC_TYPE = "antigravity-acp:error";
 export const DEFAULT_MAX_BINDINGS = 4;
 export const DEFAULT_BINDING_IDLE_MS = 5 * 60_000;

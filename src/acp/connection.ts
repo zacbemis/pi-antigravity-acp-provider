@@ -466,7 +466,14 @@ export class AntigravityAcpConnection {
 		});
 		// agy retries a 429 without updating or answering; fail the prompt before the idle watchdog.
 		const exhaustion = new ResourceExhaustionTracker((message) => {
-			rejectStall(new AntigravityAcpError("quota", message));
+			const nextRetryMs = exhaustion.nextRetryDelayMs;
+			rejectStall(new AntigravityAcpError("quota", message, {
+				details: {
+					reason: "rate_limited",
+					retries: exhaustion.retryCount,
+					...(nextRetryMs === undefined ? {} : { nextRetryMs: Math.round(nextRetryMs) }),
+				},
+			}));
 			void this.close().catch(() => undefined);
 		});
 		this.watchdogs.set(request.sessionId, watchdog);
