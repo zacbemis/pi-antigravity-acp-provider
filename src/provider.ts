@@ -18,8 +18,11 @@ export interface AntigravityProviderBundle {
 	runtime: AntigravityRuntime;
 }
 
-export function createAntigravityProvider(runtime = new AntigravityRuntime()): AntigravityProviderBundle {
-	let models = [...FALLBACK_MODELS];
+export function createAntigravityProvider(
+	runtime = new AntigravityRuntime(),
+	initialModels: readonly Model<"antigravity-acp">[] = FALLBACK_MODELS,
+): AntigravityProviderBundle {
+	let models = [...initialModels];
 	const provider: Provider<"antigravity-acp"> = {
 		id: PROVIDER_ID,
 		name: "Google Antigravity (ACP)",
@@ -144,7 +147,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 	return { provider, runtime };
 }
 
-function savedGoogleLogin(marker: string): string {
+export function savedGoogleLogin(marker: string): string {
 	if (!isGoogleLoginMarker(marker) || !hasSavedGoogleLogin()) {
 		throw new AntigravityAcpError("auth", "No saved Google login for this Pi profile. Run /login antigravity-acp.");
 	}

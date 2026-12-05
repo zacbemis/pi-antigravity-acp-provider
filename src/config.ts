@@ -52,7 +52,7 @@ export function resolveLegacyGeminiConfigPath(): string {
 export const DEFAULT_CONFIG_PATH = resolveDefaultPiConfigPath();
 export const LEGACY_GEMINI_CONFIG_PATH = resolveLegacyGeminiConfigPath();
 
-export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
+export function loadConfig(file = resolveConfigPath(), defaultPermissions: PermissionMode = "yolo"): AntigravityAcpConfig {
 	if (file === resolveConfigPath()) migrateConfig(file);
 	try {
 		const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as {
@@ -64,7 +64,7 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 			disabledTools?: unknown;
 		};
 		return {
-			permissions: isPermissionMode(parsed.permissions) ? parsed.permissions : "yolo",
+			permissions: isPermissionMode(parsed.permissions) ? parsed.permissions : defaultPermissions,
 			runtimeUpdates: isRuntimeUpdateMode(parsed.runtimeUpdates) ? parsed.runtimeUpdates : "automatic",
 			toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
 			nativeWorkflows: parsed.nativeWorkflows === true,
@@ -74,7 +74,7 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 	} catch {
 		// Missing or malformed configuration uses the documented defaults.
 	}
-	return { permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false, disabledTools: [] };
+	return { permissions: defaultPermissions, runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false, disabledTools: [] };
 }
 
 function parseToolNames(value: unknown): string[] {
