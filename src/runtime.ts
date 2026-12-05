@@ -137,6 +137,7 @@ export interface PermissionToolResult {
 }
 
 export interface AntigravityRuntimeOptions {
+	resolveBindingCwd?: () => string;
 	maxBindings?: number;
 	idleMs?: number;
 	toolActivityMode?: ToolActivityMode;
@@ -189,6 +190,7 @@ export class AntigravityRuntime {
 	private usageSeq = 0;
 
 	private readonly connectionFactory: AntigravityConnectionFactory;
+	private readonly resolveBindingCwd: () => string;
 	private readonly ensureAgent: boolean;
 	private readonly sessionStore: AcpSessionStore | undefined;
 	private readonly maxBindings: number;
@@ -206,6 +208,7 @@ export class AntigravityRuntime {
 		options?: AntigravityRuntimeOptions,
 	) {
 		this.connectionFactory = connectionFactory ?? ((connectionOptions) => new AntigravityAcpConnection(connectionOptions));
+		this.resolveBindingCwd = options?.resolveBindingCwd ?? (() => process.cwd());
 		this.ensureAgent = connectionFactory === undefined;
 		this.permissionMode = permissionMode;
 		this.toolActivityMode = options?.toolActivityMode ?? "compact";
@@ -938,7 +941,7 @@ export class AntigravityRuntime {
 		entryPromise: Promise<Binding>,
 		signal?: AbortSignal,
 	): Promise<Binding> {
-		const cwd = process.cwd();
+		const cwd = this.resolveBindingCwd();
 		let binding: Binding | undefined;
 		let bridge: PiMcpBridge | undefined;
 		const epoch = this.bindingEpoch;

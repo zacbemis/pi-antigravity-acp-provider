@@ -9,7 +9,7 @@ A [Pi](https://github.com/earendil-works/pi) provider for **Google Antigravity**
 - Supports streaming, cancellation, usage/quota reporting, persisted session restoration, and cost estimation from reference catalog rates.
 - Bridges compatible Pi tools over an authenticated loopback MCP server; `doctor`/`status` lists any omitted tools and reasons.
 - Answers native Antigravity questions through Pi selectors and text inputs, returning the answer to the same running ACP prompt. Dismissed, blocked, or headless questions are cancelled instead of leaving the agent waiting.
-- Supports persisted `default`, `auto-edit`, and `yolo` permission modes (default: `yolo`) with a single-use, fail-closed Pi permission broker for prompting modes.
+- Supports persisted `default`, `auto-edit`, and `yolo` permission modes (terminal Pi defaults to `yolo`, PI-Desktop to `default`) with a single-use, fail-closed Pi permission broker for prompting modes.
 - Verifies managed ACP runtime installs and updates against an Ed25519-signed catalog (`automatic`, `notify`, or `manual` update modes).
 - Supports interactive browser OAuth, automatic SSH/headless OAuth relay, and `GEMINI_API_KEY` authentication.
 
@@ -38,6 +38,14 @@ In Pi:
 3. Complete Google sign-in in the browser.
 4. Run `/antigravity-acp setup` to verify auth and refresh discovered models.
 5. Run `/model` to select an `antigravity-acp` model and press **Shift+Tab** to pick an advertised reasoning effort.
+
+### PI-Desktop
+
+Sign in once with `/login antigravity-acp` in terminal Pi. In PI-Desktop, open **Plugins → Import pi extension** and select the installed `pi-antigravity-acp-provider` package directory (the directory containing `package.json`). Both applications must use the same Pi profile for Desktop to find that login. Use terminal Pi to switch accounts or sign out.
+
+In a local Desktop session with extension commands active, run `/antigravity-model` to choose an ACP model, or pass an advertised model ID, for example `/antigravity-model gemini-4-neon`. The extension uses the profile's Google sign-in and opens the ACP session in the current workspace. This integration supports local workspaces.
+
+Desktop keeps its session bindings in `desktop-sessions.json` and its permission preference in `desktop-config.json` under the provider's profile directory. It starts in ACP `default` mode, which lets native tools ask for confirmation. Use `/antigravity-acp permissions` in Desktop to change that preference.
 
 ### Runtime discovery & environment
 
@@ -100,7 +108,7 @@ Type `/antigravity-acp ` in Pi for subcommand and option tab-completion:
 
 Settings live in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (default `PI_CODING_AGENT_DIR`: `~/.pi/agent`):
 
-- `permissions`: `yolo` (default), `auto_edit`, or `default`
+- `permissions`: `yolo` (terminal Pi default), `auto_edit`, or `default`
 - `runtimeUpdates`: `automatic` (default), `notify`, or `manual` — see [`docs/RUNTIME-UPDATES.md`](docs/RUNTIME-UPDATES.md)
 - `toolActivity`: `compact` (default), `off`, or `full`
 - `nativeWorkflows`: `false` (default) — excludes `run_workflow` so Antigravity does not generate `skills/system/run-workflow/SKILL.md` in your workspace (see [upstream #1330](https://github.com/google-antigravity/antigravity-cli/issues/1330)). Set to `true` to let the tool lists below control its availability.
@@ -146,7 +154,7 @@ A turn that fails with a provider error also carries one entry in the assistant 
 
 ## Security boundary
 
-This provider launches a full coding agent with your OS privileges. **The default `yolo` mode allows Antigravity-native commands and edits without confirmation.** Use `/antigravity-acp permissions default` for confirmation prompts.
+This provider launches a full coding agent with your OS privileges. **Terminal Pi defaults to `yolo`, which allows Antigravity-native commands and edits without confirmation.** Use `/antigravity-acp permissions default` for confirmation prompts.
 
 - Disabling ACP filesystem/terminal client callbacks is **not a sandbox** for Antigravity-native tools.
 - Pi hooks govern tools routed through the `pi_` MCP namespace; native tools are governed by Antigravity policy and ACP permission requests.

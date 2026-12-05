@@ -44,6 +44,7 @@ import { runSetupWizard } from "../src/wizard.js";
 import { completeAntigravityArguments } from "./command-completions.js";
 import { QUESTION_HISTORY_LIMIT } from "../src/acp/elicitation.js";
 import { answerQuestionForm } from "./elicitation.js";
+import { createDesktopBinding, desktopGoogleLogin, isDesktopExtension } from "./desktop.js";
 
 export type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 
@@ -58,13 +59,15 @@ export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 }
 
 export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: AntigravityConnectionFactory): void {
-	const shared = acquireSharedRuntime(connectionFactory);
-	const { runtime, provider } = shared;
-	pi.registerProvider(provider);
+	const binding = isDesktopExtension(pi) ? createDesktopBinding(pi, connectionFactory) : acquireSharedRuntime(connectionFactory);
+	const { runtime } = binding;
+	const desktop = "permissionFile" in binding ? binding : undefined;
+	if ("provider" in binding) pi.registerProvider(binding.provider);
 
 	let modelRegistry: ExtensionContext["modelRegistry"] | undefined;
 	async function readQuota(registry: typeof modelRegistry) {
-		const key = await registry?.getApiKeyForProvider(PROVIDER_ID);
+		if (desktop) await desktop.localSession();
+		const key = desktop ? desktopGoogleLogin() : await registry?.getApiKeyForProvider(PROVIDER_ID);
 		if (!key) throw new Error("Sign in with /login antigravity-acp before checking quota.");
 		return runtime.quota(key);
 	}
@@ -146,8 +149,20 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		getArgumentCompletions: completeAntigravityArguments,
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
 			const command = args.trim() || "doctor";
-			if (command === "setup") {
-				await runSetupWizard(ctx, runtime);
+			if (desktop && ["logout", "account", "switch-account"].includes(command)) {
+				ctx.ui.notify("Manage this shared Google login in the Pi CLI with /antigravity-acp logout or /login antigravity-acp.", "info");
+				return;
+			}
+			if (desktop) {
+				try {
+					await desktop.localSession();
+				} catch (error) {
+					ctx.ui.notify(errorMessage(error), "error");
+					return;
+				}
+			}
+			if (command === "setup" || command === "qualify") {
+				await runSetupWizard(ctx, runtime, desktop ? { getLogin: desktopGoogleLogin, permissionFile: desktop.permissionFile } : undefined);
 				return;
 			}
 			if (command === "update" || command === "update-runtime") {
@@ -193,19 +208,15 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				ctx.ui.notify([quota, formatMetrics((await runtime.snapshot()).metrics)].join("\n"), "info");
 				return;
 			}
-			if (command === "qualify") {
-				await runSetupWizard(ctx, runtime);
-				return;
-			}
 			if (command === "permissions" || command.startsWith("permissions ")) {
 				let requested = command.slice("permissions".length).trim().replaceAll("-", "_");
 				if (!requested) {
 					const choices = [
-						"yolo — allow commands and edits automatically (default)",
+						`yolo — allow commands and edits automatically${desktop ? "" : " (default)"}`,
 						"auto-edit — allow edits automatically; commands may ask",
-						"default — ask before sensitive operations",
+						`default — ask before sensitive operations${desktop ? " (default)" : ""}`,
 					];
-					const selected = await ctx.ui.select("Antigravity permission mode", choices);
+					const selected = await ctx.ui.select("Antigravity permission mode", desktop ? choices.reverse() : choices);
 					if (!selected) return;
 					requested = selected.split(" ", 1)[0]!.replaceAll("-", "_");
 				}
@@ -218,7 +229,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				}
 				const mode: PermissionMode = requested;
 				await runtime.setPermissionMode(mode);
-				savePermissionMode(mode);
+				savePermissionMode(mode, desktop?.permissionFile);
 				ctx.ui.notify(
 					mode === "yolo"
 						? "Antigravity permission mode: yolo. Commands and edits may run without confirmation."
@@ -322,8 +333,10 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 
 	pi.on("session_shutdown", async (event, ctx) => {
 		unsubscribeQuota();
-		await runtime.closeSession(ctx.sessionManager.getSessionId());
-		await releaseSharedRuntime(shared, event.reason);
+		if ("refs" in binding) {
+			await runtime.closeSession(ctx.sessionManager.getSessionId());
+			await releaseSharedRuntime(binding, event.reason);
+		}
 	});
 }
 
