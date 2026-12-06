@@ -1,4 +1,5 @@
 import { normalizeContext, type Context, type Model } from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -88,6 +89,103 @@ describe("extension entry point", () => {
 		expect([...pi.commands.keys()]).toEqual(["antigravity-acp", "gemini-acp"]);
 	});
 
+	it("scopes helper tools by provider and permission mode without replacing other tools", async () => {
+		const { pi, ctx } = await load("tools");
+		const otherModel = { ...model, provider: "other" };
+		expect(pi.tools.get(PERMISSION_TOOL_NAME)).toMatchObject({ defaultActive: false, exposure: "model-only" });
+		expect(pi.tools.get(QUESTION_TOOL_NAME)).toMatchObject({ defaultActive: false, exposure: "model-only" });
+		pi.api.setActiveTools(["bash"]);
+		await pi.emit("model_select", { model }, ctx);
+		expect(pi.api.getActiveTools()).toEqual(["bash", QUESTION_TOOL_NAME]);
+		ctx.model = model;
+		await pi.commands.get("antigravity-acp")!.handler("permissions auto-edit", ctx as never);
+		expect(pi.api.getActiveTools()).toEqual(["bash", QUESTION_TOOL_NAME, PERMISSION_TOOL_NAME]);
+		await pi.emit("model_select", { model: otherModel }, ctx);
+		expect(pi.api.getActiveTools()).toEqual(["bash"]);
+	});
+
+	it("composes with pre-turn tool selection and respects a Pi tool exclusion", async () => {
+		const { pi, ctx } = await load("turn-tools");
+		ctx.model = model;
+		await pi.commands.get("antigravity-acp")!.handler("permissions default", ctx as never);
+		pi.tools.delete(PERMISSION_TOOL_NAME);
+		const systemPromptOptions = { selectedTools: ["read", PERMISSION_TOOL_NAME] };
+		await pi.emit("before_agent_start", { systemPromptOptions }, ctx);
+		expect(systemPromptOptions.selectedTools).toEqual(["read", QUESTION_TOOL_NAME]);
+		ctx.model = { ...model, provider: "other" };
+		await pi.emit("before_agent_start", { systemPromptOptions }, ctx);
+		expect(systemPromptOptions.selectedTools).toEqual(["read"]);
+	});
+
+	it("keeps active helpers when an earlier before_agent_start handler calls setActiveTools", async () => {
+		const { registerAntigravityAcp } = await import("../extensions/index.js");
+		const { savePermissionMode } = await import("../src/config.js");
+		savePermissionMode("default");
+		vi.stubEnv("GEMINI_API_KEY", "test-key");
+		const agentDir = path.join(root, "agent");
+		const settingsManager = SettingsManager.inMemory();
+		const resourceLoader = new DefaultResourceLoader({
+			cwd: root, agentDir, settingsManager, noExtensions: true, noSkills: true,
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", () => {
+						pi.setActiveTools(["read"]);
+					});
+				},
+				(pi) => registerAntigravityAcp(pi, (options) => new AntigravityAcpConnection({
+					...options, command: process.execPath, args: [fakeAgent],
+				})),
+			],
+		});
+		await resourceLoader.reload();
+		const { session } = await createAgentSession({
+			model, cwd: root, agentDir, resourceLoader, settingsManager, sessionManager: SessionManager.inMemory(root),
+		});
+		try {
+			await session.bindExtensions({});
+			await session.prompt("request permission");
+			expect(session.getActiveToolNames()).toEqual(["read", PERMISSION_TOOL_NAME, QUESTION_TOOL_NAME]);
+			expect(session.messages).toContainEqual(expect.objectContaining({ role: "toolResult", toolName: PERMISSION_TOOL_NAME, isError: false }));
+			expect(session.messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "Decision: cancelled" }] });
+		} finally {
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			session.dispose();
+		}
+	});
+
+	it.each([
+		["yolo", "native question", QUESTION_TOOL_NAME, "Answer: cancel"],
+		["default", "request permission", PERMISSION_TOOL_NAME, "Decision: cancelled"],
+	] as const)("dispatches the active helper through a headless Pi session in %s", async (mode, prompt, toolName, text) => {
+		const { registerAntigravityAcp } = await import("../extensions/index.js");
+		const { savePermissionMode } = await import("../src/config.js");
+		savePermissionMode(mode);
+		vi.stubEnv("GEMINI_API_KEY", "test-key");
+		const agentDir = path.join(root, "agent");
+		const settingsManager = SettingsManager.inMemory();
+		const resourceLoader = new DefaultResourceLoader({
+			cwd: root, agentDir, settingsManager, noExtensions: true, noSkills: true,
+			extensionFactories: [(pi) => registerAntigravityAcp(pi, (options) => new AntigravityAcpConnection({
+				...options, command: process.execPath, args: [fakeAgent],
+			}))],
+		});
+		await resourceLoader.reload();
+		const { session } = await createAgentSession({
+			model, cwd: root, agentDir, resourceLoader, settingsManager, sessionManager: SessionManager.inMemory(root),
+		});
+		try {
+			await session.bindExtensions({});
+			expect(session.getActiveToolNames()).toContain(toolName);
+			if (mode === "yolo") expect(session.getActiveToolNames()).not.toContain(PERMISSION_TOOL_NAME);
+			await session.prompt(prompt);
+			expect(session.messages).toContainEqual(expect.objectContaining({ role: "toolResult", toolName, isError: false }));
+			expect(session.messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text }] });
+		} finally {
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			session.dispose();
+		}
+	});
+
 	it("completes arguments on the existing commands without opening an ACP connection", async () => {
 		const { pi, ctx } = await load("parent");
 		for (const name of ["antigravity-acp", "gemini-acp"]) {
@@ -144,6 +242,7 @@ describe("extension entry point", () => {
 	it("resolves a permission parked through one instance with another instance's permission tool", async () => {
 		const parent = await load("parent");
 		const child = await load("child");
+		await parent.pi.commands.get("antigravity-acp")!.handler("permissions default", parent.ctx as never);
 		const parked = await stream([user("request permission")], "parent", parent.pi.providers[0]);
 		const call = parked.content.find((block) => block.type === "toolCall");
 		if (call?.type !== "toolCall") throw new Error("missing permission tool call");
@@ -154,6 +253,13 @@ describe("extension entry point", () => {
 		const result = await tool.execute("call", { requestId: call.id }, undefined, undefined, ctx as never);
 
 		expect(result.details).toMatchObject({ requestId: call.id, optionId: "allow-once", cancelled: false });
+	});
+
+	it("cancels unexpected ACP permission requests in yolo without emitting a Pi tool call", async () => {
+		const { pi } = await load("yolo");
+		const reply = await stream([user("request permission")], "yolo", pi.providers[0]);
+		expect(reply.stopReason).toBe("stop");
+		expect(reply.content).toEqual([{ type: "text", text: "Decision: cancelled" }]);
 	});
 
 	it.each(["selected", "cancelled", "blocked", "headless"])("resumes a native question after its Pi selector is %s", async (outcome) => {

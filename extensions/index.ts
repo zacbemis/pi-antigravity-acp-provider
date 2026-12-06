@@ -63,6 +63,22 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	const { runtime, provider } = shared;
 	pi.registerProvider(provider);
 
+	function helperLoadout(names: string[], providerId: string | undefined): string[] {
+		const helpers = [PERMISSION_TOOL_NAME, QUESTION_TOOL_NAME];
+		const registered = providerId === provider.id ? pi.getAllTools() : [];
+		const required = helpers.filter((name) => registered.some((tool) => tool.name === name) &&
+			(name !== PERMISSION_TOOL_NAME || runtime.getPermissionMode() !== "yolo"));
+		const next = names.filter((name) => !helpers.includes(name) || required.includes(name));
+		for (const name of required) if (!next.includes(name)) next.push(name);
+		return next.length === names.length && next.every((name, index) => name === names[index]) ? names : next;
+	}
+
+	function syncHelperTools(providerId: string | undefined): void {
+		const active = pi.getActiveTools();
+		const next = helperLoadout(active, providerId);
+		if (next !== active) pi.setActiveTools(next);
+	}
+
 	let modelRegistry: ExtensionContext["modelRegistry"] | undefined;
 	async function readQuota(registry: typeof modelRegistry) {
 		if (runtime.usesNativeCli) return runtime.quota(undefined);
@@ -90,6 +106,8 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 
 	pi.registerTool({
 		name: PERMISSION_TOOL_NAME,
+		exposure: "model-only",
+		defaultActive: false,
 		label: "Antigravity ACP Permission",
 		description: "Presents an Antigravity ACP permission request to the user. Only call IDs emitted by the provider are valid.",
 		parameters: Type.Object({ requestId: Type.String({ minLength: 1, maxLength: 128 }) }),
@@ -128,6 +146,8 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 
 	pi.registerTool({
 		name: QUESTION_TOOL_NAME,
+		exposure: "model-only",
+		defaultActive: false,
 		label: "Antigravity Question",
 		description: "Answers a question emitted by Antigravity ACP. Only request IDs emitted by the provider are valid.",
 		parameters: Type.Object({
@@ -236,6 +256,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				}
 				const mode: PermissionMode = requested;
 				await runtime.setPermissionMode(mode);
+				syncHelperTools(ctx.model?.provider);
 				savePermissionMode(mode);
 				ctx.ui.notify(
 					mode === "yolo"
@@ -328,6 +349,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		syncHelperTools(ctx.model?.provider);
 		modelRegistry = ctx.modelRegistry;
 		runtime.setSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
 		if (runtime.usesNativeCli || loadConfig().runtimeUpdates !== "notify") return;
@@ -348,6 +370,16 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			}
 		} catch {
 			// Update checks are advisory and must not interrupt Pi startup.
+		}
+	});
+
+	pi.on("model_select", (event) => syncHelperTools(event.model.provider));
+	pi.on("before_agent_start", (event, ctx) => {
+		// Reconcile active tools changed via setActiveTools() as well as direct selectedTools edits.
+		syncHelperTools(ctx.model?.provider);
+		const options = event.systemPromptOptions;
+		if (options?.selectedTools) {
+			options.selectedTools = helperLoadout(options.selectedTools, ctx.model?.provider);
 		}
 	});
 

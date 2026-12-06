@@ -1,4 +1,4 @@
-import type { Provider } from "@earendil-works/pi-ai";
+import type { Model, Provider } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { vi } from "vitest";
 
@@ -26,6 +26,7 @@ export function createFakeExtensionApi(registry: FakeProviderRegistry): FakeExte
 	const commands = new Map<string, Command>();
 	const handlers = new Map<string, Handler[]>();
 	const listeners = new Map<string, EventListener[]>();
+	let activeTools: string[] = [];
 	const api = {
 		registerProvider(provider: Provider) {
 			providers.push(provider);
@@ -33,7 +34,11 @@ export function createFakeExtensionApi(registry: FakeProviderRegistry): FakeExte
 		},
 		registerTool(tool: Tool) {
 			tools.set(tool.name, tool);
+			if (tool.defaultActive !== false) activeTools.push(tool.name);
 		},
+		getAllTools: () => [...tools.values()],
+		getActiveTools: () => [...activeTools],
+		setActiveTools: (names: string[]) => { activeTools = [...names]; },
 		registerCommand(name: string, command: Command) {
 			commands.set(name, command);
 		},
@@ -65,6 +70,7 @@ export function createFakeExtensionApi(registry: FakeProviderRegistry): FakeExte
 }
 
 export interface FakeContext {
+	model?: Model<any>;
 	cwd: string;
 	hasUI: true;
 	sessionManager: { getSessionId(): string };

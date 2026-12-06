@@ -329,7 +329,7 @@ for await (const line of rl) {
 		const notify = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
 		// agy reports the context size after each inference; setup sends used: 0.
 		const usageUpdate = (used) => notify({ sessionUpdate: "usage_update", used, size: 1048576 });
-		if (text === "native question") {
+		if (params.prompt.at(-1)?.text === "native question") {
 			elicitationPromptId = id;
 			if (!formElicitation) {
 				// CLI 1.5.13 falls back to chat and keeps the original prompt open.
