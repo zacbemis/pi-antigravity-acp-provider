@@ -64,7 +64,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 
 	function helperLoadout(names: string[], providerId: string | undefined): string[] {
 		const helpers = [PERMISSION_TOOL_NAME, QUESTION_TOOL_NAME];
-		const registered = providerId === PROVIDER_ID ? pi.getAllTools() : [];
+		const registered = providerId === provider.id ? pi.getAllTools() : [];
 		const required = helpers.filter((name) => registered.some((tool) => tool.name === name) &&
 			(name !== PERMISSION_TOOL_NAME || runtime.getPermissionMode() !== "yolo"));
 		const next = names.filter((name) => !helpers.includes(name) || required.includes(name));
