@@ -451,6 +451,10 @@ export class AntigravityRuntime {
 		this.sessionStore?.clear();
 	}
 
+	getPermissionMode(): PermissionMode {
+		return this.permissionMode;
+	}
+
 	setPermissionMode(mode: PermissionMode): Promise<void> {
 		const change = this.modeChanges.then(async () => {
 			this.assertActive();
@@ -1153,7 +1157,8 @@ export class AntigravityRuntime {
 		binding: Binding | undefined,
 		request: RequestPermissionRequest,
 	): Promise<RequestPermissionResponse> {
-		if (!binding?.writer || binding.writer.finished || binding.permission || binding.abortRequested || request.sessionId !== binding.session.sessionId) {
+		// In yolo the Pi permission helper is inactive; fail closed if ACP still asks.
+		if (!binding?.writer || binding.mode === "yolo" || binding.writer.finished || binding.permission || binding.abortRequested || request.sessionId !== binding.session.sessionId) {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		}
 		const id = crypto.randomUUID();

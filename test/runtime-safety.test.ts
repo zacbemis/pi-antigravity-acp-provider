@@ -375,7 +375,7 @@ describe("session lifecycle", () => {
 	});
 
 	it("resumes a one-off request's parked permission and then drops its binding", async () => {
-		const { runtime, connections } = setup();
+		const { runtime, connections } = setup(undefined, "default");
 		const options = { sessionId: randomUUID(), cacheRetention: "none" as const, apiKey: "test-key" };
 		const messages = [user("request permission")];
 		const first = await drain(runtime.stream(model, { messages }, options));
@@ -508,7 +508,7 @@ describe("instruction updates during continuations", () => {
 	});
 
 	it("preserves instructions arriving during a permission continuation", async () => {
-		const { runtime, entries } = setup();
+		const { runtime, entries } = setup(undefined, "default");
 		const context = normalizeContext({ systemPrompt: "ORIGINAL", messages: [user("permission")] });
 		const first = await drain(runtime.stream(model, context, { sessionId: "permission-rules", apiKey: "test-key" }));
 		const call = first.content.find((block) => block.type === "toolCall");
@@ -585,7 +585,7 @@ describe("steering during Pi tool continuations", () => {
 
 describe("abort cleanup", () => {
 	it.each(["use bridge", "permission"])("answers parked requests on abort and keeps a healthy process: %s", async (text) => {
-		const { runtime } = setup();
+		const { runtime } = setup(undefined, "default");
 		const controller = new AbortController();
 		const first = await drain(runtime.stream(model, { tools, messages: [user(text)] }, { sessionId: "abort", apiKey: "test-key", signal: controller.signal }));
 		expect(first.stopReason).toBe("toolUse");
