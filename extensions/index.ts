@@ -318,10 +318,10 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		description: "Deprecated alias for /antigravity-acp",
 	});
 
+	pi.on("session_start", (_event, ctx) => syncHelperTools(ctx.model?.provider));
 	pi.on("session_start", async (_event, ctx) => {
 		modelRegistry = ctx.modelRegistry;
 		runtime.setSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
-		syncHelperTools(ctx.model?.provider);
 		if (loadConfig().runtimeUpdates !== "notify") return;
 		try {
 			const update = await checkAntigravityAcpUpdate();
