@@ -6,9 +6,11 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerAntigravityAcp } from "../extensions/index.js";
+import { NATIVE_AUTH_GUIDANCE, NATIVE_PROVIDER_ID } from "../src/acp/native-cli.js";
 import { createAntigravityProvider } from "../src/provider.js";
 import { projectModels } from "../src/models.js";
 import { AntigravityRuntime } from "../src/runtime.js";
+import { runSetupWizard } from "../src/wizard.js";
 
 const model = { ...projectModels([{ modelId: "gemini-test", name: "Gemini Test" }])[0]!, provider: "antigravity-acp-cli" };
 const fixture = new URL("./fixtures/fake-agent.mjs", import.meta.url).href;
@@ -141,5 +143,26 @@ describe("explicit native agy ACP", () => {
 		expect(result.errorMessage).toContain("AGY_ACP_CLI must be the absolute path");
 		expect(fetch).not.toHaveBeenCalled();
 		expect(fs.existsSync(path.join(root, "pi", "antigravity-acp-provider", "gemini"))).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")("refreshes Pi's model catalog on native CLI setup and omits auth guidance on spawn errors", async () => {
+		vi.stubEnv("AGY_ACP_CLI", installFakeCli());
+		runtime = new AntigravityRuntime();
+		const notify = vi.fn();
+		const refresh = vi.fn().mockResolvedValue({ aborted: false, errors: new Map() });
+		await runSetupWizard({ ui: { notify }, modelRegistry: { refresh } } as never, runtime);
+		expect(refresh).toHaveBeenCalledWith({ allowNetwork: true, providers: [NATIVE_PROVIDER_ID], force: true });
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining("Models discovered:"), "info");
+
+		await runtime.close();
+		vi.stubEnv("AGY_ACP_CLI", "/nonexistent/agy");
+		runtime = new AntigravityRuntime();
+		notify.mockClear();
+		await runSetupWizard({ ui: { notify }, modelRegistry: { refresh } } as never, runtime);
+		expect(notify).toHaveBeenLastCalledWith(
+			expect.stringContaining("AGY_ACP_CLI must be the absolute path"),
+			"error",
+		);
+		expect(notify.mock.calls.at(-1)?.[0]).not.toContain(NATIVE_AUTH_GUIDANCE);
 	});
 });

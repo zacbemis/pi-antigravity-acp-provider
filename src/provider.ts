@@ -9,6 +9,7 @@ import type {
 } from "@earendil-works/pi-ai";
 
 import { AntigravityAcpError } from "./acp/errors.js";
+import { NATIVE_PROVIDER_ID } from "./acp/native-cli.js";
 import { hasSavedGoogleLogin, isGoogleLoginMarker, newGoogleLoginMarker } from "./auth.js";
 import { FALLBACK_MODELS, modelForAcpStream, projectModels, PROVIDER_ID, restoreModels } from "./models.js";
 import { AntigravityRuntime } from "./runtime.js";
@@ -20,7 +21,7 @@ export interface AntigravityProviderBundle {
 
 export function createAntigravityProvider(runtime = new AntigravityRuntime()): AntigravityProviderBundle {
 	// A stored standalone OAuth record takes precedence over ambient auth in Pi.
-	const id = runtime.usesNativeCli ? "antigravity-acp-cli" : PROVIDER_ID;
+	const id = runtime.usesNativeCli ? NATIVE_PROVIDER_ID : PROVIDER_ID;
 	const catalog = (entries: readonly Model<"antigravity-acp">[]) =>
 		entries.map((entry) => entry.provider === id ? entry : { ...entry, provider: id });
 	let models = catalog(FALLBACK_MODELS);

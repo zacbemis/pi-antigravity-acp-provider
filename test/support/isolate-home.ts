@@ -13,5 +13,6 @@ export default function isolateHome(): (() => void) | undefined {
 	process.env.USERPROFILE = home;
 	process.env.PI_CODING_AGENT_DIR = path.join(home, ".pi", "agent");
 	delete process.env.GEMINI_HOME;
+	delete process.env.AGY_ACP_CLI;
 	return () => fs.rmSync(home, { recursive: true, force: true });
 }

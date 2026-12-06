@@ -18,4 +18,5 @@ export function resolveNativeAgy(pathSetting: string): { command: string; args: 
 	);
 }
 
+export const NATIVE_PROVIDER_ID = "antigravity-acp-cli";
 export const NATIVE_AUTH_GUIDANCE = "Native agy ACP uses the CLI's own authentication. Sign in or switch accounts in agy, then restart Pi.";
