@@ -318,8 +318,8 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		description: "Deprecated alias for /antigravity-acp",
 	});
 
-	pi.on("session_start", (_event, ctx) => syncHelperTools(ctx.model?.provider));
 	pi.on("session_start", async (_event, ctx) => {
+		syncHelperTools(ctx.model?.provider);
 		modelRegistry = ctx.modelRegistry;
 		runtime.setSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
 		if (loadConfig().runtimeUpdates !== "notify") return;
@@ -345,12 +345,11 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 
 	pi.on("model_select", (event) => syncHelperTools(event.model.provider));
 	pi.on("before_agent_start", (event, ctx) => {
-		// Compose with tool selection already changed by earlier handlers in this turn.
+		// Reconcile active tools changed via setActiveTools() as well as direct selectedTools edits.
+		syncHelperTools(ctx.model?.provider);
 		const options = event.systemPromptOptions;
 		if (options?.selectedTools) {
 			options.selectedTools = helperLoadout(options.selectedTools, ctx.model?.provider);
-		} else {
-			syncHelperTools(ctx.model?.provider);
 		}
 	});
 

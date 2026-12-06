@@ -117,6 +117,42 @@ describe("extension entry point", () => {
 		expect(systemPromptOptions.selectedTools).toEqual(["read"]);
 	});
 
+	it("keeps active helpers when an earlier before_agent_start handler calls setActiveTools", async () => {
+		const { registerAntigravityAcp } = await import("../extensions/index.js");
+		const { savePermissionMode } = await import("../src/config.js");
+		savePermissionMode("default");
+		vi.stubEnv("GEMINI_API_KEY", "test-key");
+		const agentDir = path.join(root, "agent");
+		const settingsManager = SettingsManager.inMemory();
+		const resourceLoader = new DefaultResourceLoader({
+			cwd: root, agentDir, settingsManager, noExtensions: true, noSkills: true,
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", () => {
+						pi.setActiveTools(["read"]);
+					});
+				},
+				(pi) => registerAntigravityAcp(pi, (options) => new AntigravityAcpConnection({
+					...options, command: process.execPath, args: [fakeAgent],
+				})),
+			],
+		});
+		await resourceLoader.reload();
+		const { session } = await createAgentSession({
+			model, cwd: root, agentDir, resourceLoader, settingsManager, sessionManager: SessionManager.inMemory(root),
+		});
+		try {
+			await session.bindExtensions({});
+			await session.prompt("request permission");
+			expect(session.getActiveToolNames()).toEqual(["read", PERMISSION_TOOL_NAME, QUESTION_TOOL_NAME]);
+			expect(session.messages).toContainEqual(expect.objectContaining({ role: "toolResult", toolName: PERMISSION_TOOL_NAME, isError: false }));
+			expect(session.messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "Decision: cancelled" }] });
+		} finally {
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			session.dispose();
+		}
+	});
+
 	it.each([
 		["yolo", "native question", QUESTION_TOOL_NAME, "Answer: cancel"],
 		["default", "request permission", PERMISSION_TOOL_NAME, "Decision: cancelled"],
