@@ -45,6 +45,18 @@ In Pi:
 - **Proxies:** Loopback MCP traffic bypasses proxies. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` are preserved. On macOS with no explicit proxy env, enabled system HTTP proxies are probed to avoid unsupported SOCKS auto-selection. Set `PI_ANTIGRAVITY_ACP_PROXY` to an HTTP/HTTPS URL to override child proxy settings without modifying the parent environment.
 - **Node & TLS:** Standalone Pi builds need `node`/`nodejs` on `PATH` (or `NODE` set). `SSL_CERT_FILE` is preserved, falling back to `NIX_SSL_CERT_FILE` or a system CA bundle.
 
+### Experimental: use the installed `agy` CLI
+
+Sign in through Google's `agy` CLI first, then start Pi with `AGY_ACP_CLI` set to the absolute path to the `agy` executable. For example, on macOS/Linux if `agy` is on your `PATH`:
+
+```sh
+AGY_ACP_CLI="$(command -v agy)" pi
+```
+
+Select an `antigravity-acp-cli` model in Pi's `/model` picker. The provider runs `agy acp` in the Pi session's working directory and uses the CLI's own credentials without touching Pi's existing `antigravity-acp` login. Use `/antigravity-acp setup` to probe the CLI. This mode only supports ACP's `default` permission policy (ask before sensitive operations); it does not support managed updates, Pi-side quota checks or account changes, or cross-restart ACP session restoration. Pi tools still require HTTP MCP; this backend does not add a stdio bridge.
+
+The verified standalone runtime remains the default. Unset `AGY_ACP_CLI` to return to it. An invalid explicit CLI path fails rather than falling back to another account or runtime.
+
 ### Intel macOS setup caveat
 
 Google's standalone Intel macOS (`darwin-x86_64`) ACP builds (including `1.5.2`) have an upstream Hardened Runtime/libffi startup hang where `initialize` never answers ([upstream #1393](https://github.com/google-antigravity/antigravity-cli/issues/1393)). A `SyntaxWarning` on stderr is unrelated, and retrying or raising timeouts will not fix an affected binary. This provider does not strip or replace Google's code signatures.

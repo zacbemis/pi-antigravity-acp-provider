@@ -19,11 +19,22 @@ export interface AntigravityProviderBundle {
 }
 
 export function createAntigravityProvider(runtime = new AntigravityRuntime()): AntigravityProviderBundle {
-	let models = [...FALLBACK_MODELS];
+	// A stored standalone OAuth record takes precedence over ambient auth in Pi.
+	const id = runtime.usesNativeCli ? "antigravity-acp-cli" : PROVIDER_ID;
+	const catalog = (entries: readonly Model<"antigravity-acp">[]) =>
+		entries.map((entry) => entry.provider === id ? entry : { ...entry, provider: id });
+	let models = catalog(FALLBACK_MODELS);
 	const provider: Provider<"antigravity-acp"> = {
-		id: PROVIDER_ID,
-		name: "Google Antigravity (ACP)",
-		auth: {
+		id,
+		name: runtime.usesNativeCli ? "Google Antigravity (agy CLI)" : "Google Antigravity (ACP)",
+		auth: runtime.usesNativeCli ? {
+			apiKey: {
+				name: "Authentication managed by agy",
+				async resolve() {
+					return { auth: {}, source: "agy CLI" };
+				},
+			},
+		} : {
 			oauth: {
 				name: "Google Antigravity (ACP)",
 				loginLabel: "Sign in with Google",
@@ -100,6 +111,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 		getModels: () => models,
 		async refreshModels(context: RefreshModelsContext) {
 			if (!context.allowNetwork) {
+				if (runtime.usesNativeCli) return;
 				// Restore the last discovered catalog before Pi resolves startup model
 				// patterns, so models outside the offline fallback stay selectable.
 				const restored = restoreModels(context.stored?.models ?? []);
@@ -113,14 +125,14 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 			}
 			let discovered;
 			try {
-				const key =
-					context.credential?.type === "oauth"
+				const key = runtime.usesNativeCli ? undefined
+					: context.credential?.type === "oauth"
 						? savedGoogleLogin(context.credential.access)
 						: context.credential?.type === "api_key"
 							? context.credential.key
 							: process.env.GEMINI_API_KEY?.trim();
-				if (!key) return;
-				discovered = projectModels(await runtime.discoverModels(key, context.signal));
+				if (!key && !runtime.usesNativeCli) return;
+				discovered = catalog(projectModels(await runtime.discoverModels(key, context.signal)));
 			} catch {
 				// Startup refresh must not hide the conservative offline catalog when
 				// authentication is absent, expired, or temporarily unavailable.
@@ -128,7 +140,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 			}
 			if (discovered.length === 0) return;
 			await context.publish({
-				persist: { models: discovered, checkedAt: Date.now() },
+				...(runtime.usesNativeCli ? {} : { persist: { models: discovered, checkedAt: Date.now() } }),
 				update: () => {
 					models = discovered;
 				},

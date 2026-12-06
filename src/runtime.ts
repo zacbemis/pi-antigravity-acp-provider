@@ -29,6 +29,7 @@ import {
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
 import { providerAcpDirectory, providerAcpEnvironment } from "./acp/credential-storage.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
+import { NATIVE_AUTH_GUIDANCE, resolveNativeAgy } from "./acp/native-cli.js";
 import { quotaExhaustion } from "./acp/quota.js";
 import { confirmsPermissionMode, permissionModeId, unsupportedPermissionMode } from "./acp/permission-policy.js";
 import { canonicalJson } from "./acp/runtime-manifest.js";
@@ -171,6 +172,7 @@ export interface RuntimeSnapshot {
 export type AntigravityConnectionFactory = (options: AntigravityConnectionOptions) => AntigravityAcpConnection;
 
 export class AntigravityRuntime {
+	private readonly nativeCliPath = process.env.AGY_ACP_CLI;
 	private readonly bindings = new Map<string, Promise<Binding>>();
 	private readonly questions = new Map<string, QuestionForm>();
 	private readonly resolvedBindings = new Set<Binding>();
@@ -208,11 +210,19 @@ export class AntigravityRuntime {
 	) {
 		this.connectionFactory = connectionFactory ?? ((connectionOptions) => new AntigravityAcpConnection(connectionOptions));
 		this.ensureAgent = connectionFactory === undefined;
-		this.permissionMode = permissionMode;
+		this.permissionMode = this.usesNativeCli ? "default" : permissionMode;
 		this.toolActivityMode = options?.toolActivityMode ?? "compact";
-		this.sessionStore = sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
+		this.sessionStore = this.usesNativeCli ? undefined : sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
 		this.maxBindings = positiveInt(options?.maxBindings ?? process.env.PI_ANTIGRAVITY_MAX_BINDINGS, DEFAULT_MAX_BINDINGS, 1);
 		this.idleMs = positiveInt(options?.idleMs ?? process.env.PI_ANTIGRAVITY_BINDING_IDLE_MS, DEFAULT_BINDING_IDLE_MS, 1);
+	}
+
+	get usesNativeCli(): boolean {
+		return this.nativeCliPath !== undefined;
+	}
+
+	nativeCliCommand(): string | undefined {
+		return this.nativeCliPath === undefined ? undefined : resolveNativeAgy(this.nativeCliPath).command;
 	}
 
 	stream(model: AntigravityModel, context: Context, options: SimpleStreamOptions = {}): PiEventWriter {
@@ -248,10 +258,11 @@ export class AntigravityRuntime {
 	}
 
 	async discoverModels(apiKey: string | undefined, signal?: AbortSignal): Promise<AcpModelInfo[]> {
+		if (this.usesNativeCli) apiKey = undefined;
 		this.assertActive();
 		const epoch = this.bindingEpoch;
 		if (signal?.aborted) throw abortError();
-		if (this.ensureAgent) await ensureAntigravityAcpReady();
+		if (this.ensureAgent && !this.usesNativeCli) await ensureAntigravityAcpReady();
 		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
 		const cwd = resolveUtilityCwd();
@@ -271,6 +282,7 @@ export class AntigravityRuntime {
 
 	/** Live quota from agy's own `/usage`, which answers without model inference. */
 	async quota(apiKey: string | undefined, signal?: AbortSignal): Promise<AntigravityQuotaSnapshot> {
+		if (this.usesNativeCli) throw new AntigravityAcpError("protocol", "Quota is not available through native agy ACP. Check usage in agy.");
 		this.assertActive();
 		if (signal?.aborted) throw abortError();
 		const credentialId = credentialIdentity(apiKey);
@@ -342,6 +354,7 @@ export class AntigravityRuntime {
 		onProgress?: (message: string) => void,
 		manualInteraction?: ManualGoogleLoginInteraction,
 	): Promise<void> {
+		if (this.usesNativeCli) throw new AntigravityAcpError("auth", NATIVE_AUTH_GUIDANCE);
 		this.assertActive();
 		signal?.throwIfAborted();
 		const epoch = this.bindingEpoch;
@@ -416,6 +429,7 @@ export class AntigravityRuntime {
 		signal?: AbortSignal,
 		onProgress?: (message: string) => void,
 	): Promise<void> {
+		if (this.usesNativeCli) throw new AntigravityAcpError("auth", NATIVE_AUTH_GUIDANCE);
 		this.assertActive();
 		const epoch = this.bindingEpoch;
 		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
@@ -439,6 +453,7 @@ export class AntigravityRuntime {
 	}
 
 	logout(): Promise<void> {
+		if (this.usesNativeCli) return Promise.reject(new AntigravityAcpError("auth", NATIVE_AUTH_GUIDANCE));
 		return this.logoutInFlight ??= this.resetAuthentication().finally(() => {
 			this.logoutInFlight = undefined;
 		});
@@ -452,6 +467,9 @@ export class AntigravityRuntime {
 	}
 
 	setPermissionMode(mode: PermissionMode): Promise<void> {
+		if (this.usesNativeCli && mode !== "default") {
+			return Promise.reject(new AntigravityAcpError("protocol", "Native agy ACP currently supports only the default permission mode."));
+		}
 		const change = this.modeChanges.then(async () => {
 			this.assertActive();
 			this.permissionMode = mode;
@@ -605,12 +623,13 @@ export class AntigravityRuntime {
 		const sessionEpoch = this.sessionEpoch(key);
 		this.retainBusyKey(key);
 		try {
-			if (this.ensureAgent) await ensureAntigravityAcpReady();
+			if (this.ensureAgent && !this.usesNativeCli) await ensureAntigravityAcpReady();
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const tools = context.tools ?? [];
 			const acpModelId = resolveAcpModelId(model, options.reasoning);
-			let binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+			const apiKey = this.usesNativeCli ? undefined : options.apiKey;
+			let binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			// Check before continuation early returns as well as before fresh prompts.
@@ -618,11 +637,11 @@ export class AntigravityRuntime {
 				binding.toolFingerprint !== piToolFingerprint(tools)) {
 				await this.invalidateBinding(binding);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+				binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
 			} else if (isConnectionDead(binding.connection)) {
 				await this.dropBinding(key, binding, false);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+				binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
 			}
 
 			// Permission and Pi tool results resume the still-running ACP prompt rather than
@@ -653,7 +672,7 @@ export class AntigravityRuntime {
 					cancelPiTools(binding, "Pi continued without returning every requested tool result");
 					await this.dropBinding(key, binding);
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
-					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+					binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
 				} else {
 					binding.writer = writer;
 					this.touchBinding(binding);
@@ -703,7 +722,7 @@ export class AntigravityRuntime {
 				await this.modeChanges;
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				// A queued caller may hold an obsolete binding after shutdown/mode changes.
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+				binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
 				if (
 					binding.needsReconstruction || binding.mode !== this.permissionMode ||
 					this.confirmedMode(binding) !== this.permissionMode ||
@@ -714,7 +733,7 @@ export class AntigravityRuntime {
 				) {
 					await this.dropBinding(key, binding, true);
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
-					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+					binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
 				}
 				binding.writer = writer;
 				if (binding.modelId !== acpModelId) {
@@ -1303,9 +1322,10 @@ export class AntigravityRuntime {
 	private createConnection(options: AntigravityConnectionOptions, apiKey?: string): AntigravityAcpConnection {
 		this.assertActive();
 		if (this.logoutInFlight) throw new AntigravityAcpError("auth", "Antigravity ACP logout is in progress");
-		const env = providerAcpEnvironment(options.env);
+		const nativeCli = this.nativeCliPath === undefined ? undefined : resolveNativeAgy(this.nativeCliPath);
+		const env = nativeCli ? { ...options.env ?? process.env } : providerAcpEnvironment(options.env);
 		if (apiKey && isGoogleLoginMarker(apiKey)) delete env.GEMINI_API_KEY;
-		const connection = this.connectionFactory({ ...options, env });
+		const connection = this.connectionFactory({ ...options, env, ...(nativeCli ? { nativeCli } : {}) });
 		this.activeConnections.add(connection);
 		void connection.process.exited.then(() => this.activeConnections.delete(connection)).catch(() => undefined);
 		return connection;

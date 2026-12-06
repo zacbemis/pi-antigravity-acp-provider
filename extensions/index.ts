@@ -7,6 +7,7 @@ import { Type } from "typebox";
 
 import { describeCredentialStorage, providerAcpEnvironment } from "../src/acp/credential-storage.js";
 import { errorMessage } from "../src/acp/errors.js";
+import { NATIVE_AUTH_GUIDANCE } from "../src/acp/native-cli.js";
 import { resolveAntigravityAcpEntry } from "../src/acp/process.js";
 import {
 	checkAntigravityAcpUpdate,
@@ -64,6 +65,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 
 	let modelRegistry: ExtensionContext["modelRegistry"] | undefined;
 	async function readQuota(registry: typeof modelRegistry) {
+		if (runtime.usesNativeCli) return runtime.quota(undefined);
 		const key = await registry?.getApiKeyForProvider(PROVIDER_ID);
 		if (!key) throw new Error("Sign in with /login antigravity-acp before checking quota.");
 		return runtime.quota(key);
@@ -151,6 +153,10 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				return;
 			}
 			if (command === "update" || command === "update-runtime") {
+				if (runtime.usesNativeCli) {
+					ctx.ui.notify("Update the native agy CLI with its own installer.", "info");
+					return;
+				}
 				const result = await updateAntigravityAcpRuntime((message) => ctx.ui.notify(message, "info"));
 				ctx.ui.notify(
 					result.changed
@@ -161,6 +167,10 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				return;
 			}
 			if (command === "updates" || command.startsWith("updates ")) {
+				if (runtime.usesNativeCli) {
+					ctx.ui.notify("Native agy CLI updates are managed outside Pi.", "info");
+					return;
+				}
 				const requested = command.slice("updates".length).trim();
 				if (!requested) {
 					ctx.ui.notify(`Antigravity runtime updates: ${loadConfig().runtimeUpdates}`, "info");
@@ -178,6 +188,10 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				return;
 			}
 			if (command === "logout" || command === "account" || command === "switch-account") {
+				if (runtime.usesNativeCli) {
+					ctx.ui.notify(NATIVE_AUTH_GUIDANCE, "info");
+					return;
+				}
 				await runtime.logout();
 				ctx.ui.notify(
 					"Cleared this Pi profile's Google login and saved ACP sessions. Use /logout to remove the Pi sign-in record, or /login antigravity-acp to choose another account.",
@@ -198,6 +212,10 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				return;
 			}
 			if (command === "permissions" || command.startsWith("permissions ")) {
+				if (runtime.usesNativeCli) {
+					ctx.ui.notify("Native agy ACP currently supports only the default permission mode. Use standalone ACP for other modes.", "info");
+					return;
+				}
 				let requested = command.slice("permissions".length).trim().replaceAll("-", "_");
 				if (!requested) {
 					const choices = [
@@ -261,21 +279,33 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			}
 			let entry: string;
 			try {
-				entry = resolveAntigravityAcpEntry();
+				entry = runtime.usesNativeCli ? `${runtime.nativeCliCommand()} acp` : resolveAntigravityAcpEntry();
 			} catch (error) {
 				entry = error instanceof Error ? error.message : String(error);
 			}
 			const snapshot = await runtime.snapshot(verbose);
-			const auth = runtime.inspectLocalAuth();
-			const setup = inspectRuntimeSetup();
-			const update = await checkAntigravityAcpUpdate().catch(() => undefined);
-			ctx.ui.notify(
-				[
-					`Antigravity ACP provider ${PACKAGE_VERSION}`,
+			let runtimeInfo: string[];
+			if (runtime.usesNativeCli) {
+				runtimeInfo = [
+					`Runtime: native agy CLI (externally managed); ACP SDK ${ACP_SDK_VERSION}, protocol ${ACP_PROTOCOL_VERSION}`,
+					`Antigravity server: ${entry}`,
+					"Authentication: managed by agy (not checked)",
+				];
+			} else {
+				const auth = runtime.inspectLocalAuth();
+				const setup = inspectRuntimeSetup();
+				const update = await checkAntigravityAcpUpdate().catch(() => undefined);
+				runtimeInfo = [
 					`Runtime: installed=${setup.installedVersion ?? "external/unknown"} approved=${update?.approvedVersion ?? setup.approvedVersion} registry=${update?.latestVersion ?? "unavailable"} updates=${setup.updateMode}; ACP SDK ${ACP_SDK_VERSION}, protocol ${ACP_PROTOCOL_VERSION}`,
 					`Antigravity server: ${entry}`,
 					`Authentication: ${auth.status}${auth.authType ? ` (${auth.authType})` : ""}`,
 					`Credential storage (preflight): ${describeCredentialStorage({ env: providerAcpEnvironment() })}`,
+				];
+			}
+			ctx.ui.notify(
+				[
+					`Antigravity ACP provider ${PACKAGE_VERSION}`,
+					...runtimeInfo,
 					`Requested permission mode: ${permissionModeLabel(snapshot.permissionMode)}`,
 					`Tool activity mode: ${snapshot.toolActivityMode}`,
 					`Active bindings: ${snapshot.bindings}`,
@@ -300,7 +330,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	pi.on("session_start", async (_event, ctx) => {
 		modelRegistry = ctx.modelRegistry;
 		runtime.setSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
-		if (loadConfig().runtimeUpdates !== "notify") return;
+		if (runtime.usesNativeCli || loadConfig().runtimeUpdates !== "notify") return;
 		try {
 			const update = await checkAntigravityAcpUpdate();
 			if (update.approvalPending) {

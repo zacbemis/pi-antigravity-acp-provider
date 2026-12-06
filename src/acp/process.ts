@@ -18,6 +18,7 @@ export interface AntigravityProcessOptions {
 	cwd: string;
 	entryPath?: string;
 	command?: string;
+	nativeCli?: { command: string; args: string[] };
 	args?: string[];
 	env?: NodeJS.ProcessEnv;
 	/** Overrides the credential-storage resolution seams (keychain probe and
@@ -142,7 +143,7 @@ export class AntigravityProcess {
 			const nodeBinary = resolveNodeBinary(options.env?.NODE, options.env ?? process.env);
 			const launch = options.entryPath
 				? { command: nodeBinary, args: [options.entryPath, ...(options.args ?? [])] }
-				: resolveAntigravityAcpLaunch();
+				: options.nativeCli ?? resolveAntigravityAcpLaunch();
 			command = nodeBinary;
 			args = [resolveSupervisorEntry(), "--command", launch.command, ...launch.args];
 		}
@@ -151,10 +152,8 @@ export class AntigravityProcess {
 			resolveExit = resolve;
 		});
 
-		const env = applyCredentialStorageEnvironment(
-			applyDefaultTlsEnvironment(applyAcpProxyEnvironment(options.env ?? process.env)),
-			options.credentialStorage ?? {},
-		);
+		const baseEnv = applyDefaultTlsEnvironment(applyAcpProxyEnvironment(options.env ?? process.env));
+		const env = options.nativeCli ? baseEnv : applyCredentialStorageEnvironment(baseEnv, options.credentialStorage ?? {});
 		const child = spawn(command, args, {
 			cwd: path.resolve(options.cwd),
 			env,

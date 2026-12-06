@@ -16,7 +16,7 @@ const qualifiedModelRejected = scenario === "effort-selector" || scenario === "l
 const effortSelector = scenario === "effort-selector";
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 let model = "auto";
-let mode = "default";
+let mode = scenario === "native-cli" ? "auto" : "default";
 let effort = "high";
 let permissionPromptId;
 let elicitationPromptId;
@@ -111,7 +111,7 @@ for await (const line of rl) {
 				agentCapabilities: {
 					loadSession: true,
 					promptCapabilities: { image: true, embeddedContext: true },
-					mcpCapabilities: { http: scenario !== "no-mcp" },
+					mcpCapabilities: { http: scenario !== "no-mcp" && scenario !== "native-cli" },
 					sessionCapabilities: { resume: {} },
 				},
 			},
