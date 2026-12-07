@@ -5,6 +5,17 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
+import { registerAskTool } from "../src/tasks/ask.js";
+import {
+	openArtifact,
+	renderArtifacts,
+	renderRuns,
+	renderTaskLogs,
+	renderTaskTail,
+	stopRuns,
+} from "../src/tasks/commands.js";
+import { backgroundRuns } from "../src/tasks/registry.js";
+
 import { describeCredentialStorage, providerAcpEnvironment } from "../src/acp/credential-storage.js";
 import { errorMessage } from "../src/acp/errors.js";
 import { NATIVE_AUTH_GUIDANCE } from "../src/acp/native-cli.js";
@@ -21,6 +32,7 @@ import {
 	loadConfig,
 	permissionModeLabel,
 	savePermissionMode,
+	saveReadonly,
 	saveRuntimeUpdateMode,
 	saveToolActivityMode,
 	type PermissionMode,
@@ -168,6 +180,77 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		getArgumentCompletions: completeAntigravityArguments,
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
 			const command = args.trim() || "doctor";
+			if (command === "tasks" || command.startsWith("tasks ")) {
+				const rest = command.slice("tasks".length).trim();
+				if (rest.startsWith("tail")) {
+					const id = Number(rest.slice("tail".length).trim());
+					ctx.ui.notify(
+						Number.isFinite(id) ? await renderTaskTail(id) : "Usage: /antigravity-acp tasks tail <id>",
+						"info",
+					);
+					return;
+				}
+				ctx.ui.notify(await renderTaskLogs(), "info");
+				return;
+			}
+			if (command === "artifacts" || command.startsWith("artifacts ")) {
+				const rest = command.slice("artifacts".length).trim();
+				if (rest.startsWith("open")) {
+					const index = Number(rest.slice("open".length).trim());
+					ctx.ui.notify(
+						Number.isFinite(index) ? await openArtifact(index) : "Usage: /antigravity-acp artifacts open <n>",
+						"info",
+					);
+					return;
+				}
+				ctx.ui.notify(await renderArtifacts(rest || undefined), "info");
+				return;
+			}
+			if (command === "runs") {
+				ctx.ui.notify(renderRuns(), "info");
+				return;
+			}
+			if (command === "stop" || command.startsWith("stop ")) {
+				ctx.ui.notify(stopRuns(command.slice("stop".length).trim() || undefined), "info");
+				return;
+			}
+			if (command === "readonly" || command.startsWith("readonly ")) {
+				const requested = command.slice("readonly".length).trim().toLowerCase();
+				if (!requested) {
+					ctx.ui.notify(`Readonly delegation: ${loadConfig().readonly ? "on" : "off"}`, "info");
+					return;
+				}
+				if (requested !== "on" && requested !== "off") {
+					ctx.ui.notify("Usage: /antigravity-acp readonly [on|off]", "warning");
+					return;
+				}
+				saveReadonly(requested === "on");
+				ctx.ui.notify(
+					requested === "on"
+						? "Readonly delegation on: ask_antigravity runs sandboxed in plan mode."
+						: "Readonly delegation off: ask_antigravity runs may mutate again.",
+					"info",
+				);
+				return;
+			}
+			if (command === "tools") {
+				const toolConfig = loadConfig();
+				const enabled =
+					toolConfig.enabledTools === undefined
+						? "all (no allowlist)"
+						: toolConfig.enabledTools.length === 0
+							? "none"
+							: toolConfig.enabledTools.join(", ");
+				ctx.ui.notify(
+					[
+						`Antigravity built-in tools enabled: ${enabled}`,
+						`Disabled: ${toolConfig.disabledTools.length ? toolConfig.disabledTools.join(", ") : "none"}`,
+						"Set them in the provider config (enabledTools / disabledTools).",
+					].join("\n"),
+					"info",
+				);
+				return;
+			}
 			if (command === "setup") {
 				await runSetupWizard(ctx, runtime);
 				return;
@@ -338,6 +421,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			);
 		},
 	};
+	registerAskTool(pi);
 	pi.registerCommand("antigravity-acp", commandDefinition);
 	pi.registerCommand("gemini-acp", {
 		...commandDefinition,
@@ -388,6 +472,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {
+		backgroundRuns.disposeAll();
 		unsubscribeQuota();
 		await runtime.closeSession(ctx.sessionManager.getSessionId());
 		await releaseSharedRuntime(shared, event.reason);

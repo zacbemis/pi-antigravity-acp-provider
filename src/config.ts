@@ -13,6 +13,8 @@ export interface AntigravityAcpConfig {
 	toolActivity: ToolActivityMode;
 	contextWindow?: number;
 	nativeWorkflows: boolean;
+	/** Refuse mutating delegation: every `ask_antigravity` run goes out sandboxed and in plan mode. */
+	readonly?: boolean;
 	enabledTools?: string[];
 	disabledTools: string[];
 }
@@ -68,6 +70,7 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 		toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
 		...(contextWindow === undefined ? {} : { contextWindow }),
 		nativeWorkflows: parsed.nativeWorkflows === true,
+		...(parsed.readonly === true ? { readonly: true as const } : {}),
 		...(parsed.enabledTools === undefined ? {} : { enabledTools: parseToolNames(parsed.enabledTools) }),
 		disabledTools: parseToolNames(parsed.disabledTools),
 	};
@@ -98,6 +101,10 @@ export function saveRuntimeUpdateMode(mode: RuntimeUpdateMode, file = resolveCon
 
 export function saveToolActivityMode(mode: ToolActivityMode, file = resolveConfigPath()): void {
 	writeConfig({ ...loadConfig(file), toolActivity: mode }, file);
+}
+
+export function saveReadonly(enabled: boolean, file = resolveConfigPath()): void {
+	writeConfig({ ...loadConfig(file), readonly: enabled }, file);
 }
 
 function writeConfig(config: AntigravityAcpConfig, file: string): void {

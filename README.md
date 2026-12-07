@@ -152,6 +152,37 @@ A turn that fails with a provider error also carries one entry in the assistant 
 - Account quota exhausted: `{ reason: "account_exhausted", model, resetAt? }`, with `resetAt` as an ISO 8601 time.
 - Persistent 429 `RESOURCE_EXHAUSTED`: `{ reason: "rate_limited", retries, nextRetryMs? }`.
 
+## Background delegation & artifacts
+
+The provider exposes `ask_antigravity`, a tool the model can call to delegate a prompt to Antigravity's headless CLI. With `background: true` the call returns a `bg_<id>` run id immediately; when the run settles its answer is delivered back into the session as an untrusted message that starts a turn. Up to four runs are in flight at once, and a fifth is refused with a message telling the model to stop one or run without `background`. Escape does not kill a background run; only an explicit stop does.
+
+| Parameter | Effect |
+| --- | --- |
+| `prompt` | The delegated prompt (required) |
+| `model` | Model for the run |
+| `cwd` | Working directory (defaults to the Pi session cwd) |
+| `conversationId` | Resume a previous run; the answer reports the id to continue from |
+| `includeContext` | `"none"` (default), `"digest"` (bounded transcript in the prompt) or `"full"` (whole transcript written to a temp file the run is told to read) |
+| `mode` | `accept-edits`, `auto` or `plan` |
+| `background` | Return a run id immediately and deliver the answer later |
+
+Every run captures the returned `conversation_id`, so a follow-up can pick up the same Antigravity conversation.
+
+| Command | What it shows |
+| --- | --- |
+| `/antigravity-acp runs` | Background runs currently in flight |
+| `/antigravity-acp stop [runId]` | Stops one run, or every run when no id is given |
+| `/antigravity-acp readonly [on\|off]` | When on, every `ask_antigravity` run goes out with `--sandbox --mode plan` and a conflicting `mode` is refused |
+| `/antigravity-acp tools` | Which Antigravity built-in tools are enabled or disabled |
+| `/antigravity-acp tasks` | Antigravity's own `task-<N>.log` files, newest first, with liveness |
+| `/antigravity-acp tasks tail <id>` | Last lines of one task log |
+| `/antigravity-acp artifacts [conversationId]` | Files Antigravity produced for a conversation |
+| `/antigravity-acp artifacts open <n>` | Opens the nth artifact with the platform handler |
+
+Artifacts and task logs are read from the Antigravity state root (`~/.gemini/antigravity-acp`, overridable with `PI_ANTIGRAVITY_ACP_STATE_DIR`). Both surfaces are read-only: nothing is created or modified, and symlinks that resolve outside the conversation directory are dropped. Task liveness comes from one batched `lsof` call; when `lsof` is unavailable the list reports liveness as unknown instead of guessing.
+
+A background run lives and dies with the Pi session. `/new`, `/fork`, `/resume` and `/reload` tear down the extension instance, so in-flight runs are stopped and their answers are not delivered. `background` is refused in print and JSON modes, which cannot receive a later message.
+
 ## Reliability & diagnostics
 
 - **Early lifecycle & debug logs:** Valid requests emit Pi's `start` event before setup begins. Set `PI_ANTIGRAVITY_ACP_DEBUG=1` to write private, bounded JSONL phase/timing metadata logs under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/debug/` (paths are listed in `status`/`doctor`). See [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md).
