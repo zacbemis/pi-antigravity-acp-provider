@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { buildPromptParts, neutralizeSlashCommands } from "../src/stream/context.js";
 import { usageFromPrompt } from "../src/stream/usage.js";
 
-const LIMIT = 32_000;
+const LIMIT = 180_000;
 const IMAGE = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
 const TOOL_IMAGE = { type: "image" as const, data: "dG9vbA==", mimeType: "image/png" };
 const STEER_IMAGE = { type: "image" as const, data: "c3RlZXI=", mimeType: "image/jpeg" };
@@ -27,12 +27,18 @@ function resourceText(block: unknown): string {
 	if (typeof resource?.text !== "string") throw new Error("expected text resource");
 	return resource.text;
 }
+function promptBytes(prompt: ReturnType<typeof buildPromptParts>["prompt"]): number {
+	return prompt.reduce((bytes, block) => bytes + Buffer.byteLength(
+		block.type === "text" ? block.text : block.type === "resource" ? resourceText(block) : "",
+	), 0);
+}
 
 describe("bounded context reconstruction", () => {
 	it("delivers the active request and images explicitly despite an oversized tool result", () => {
-		const { prompt } = buildPromptParts(toolContext("x".repeat(40_000) + "RESULT_TAIL"), true);
+		const { prompt } = buildPromptParts(toolContext("x".repeat(210_000) + "RESULT_TAIL"), true);
 		const history = resourceText(prompt[0]);
-		expect(history.length).toBeLessThanOrEqual(LIMIT);
+		expect(Buffer.byteLength(history)).toBeGreaterThan(170_000);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
 		expect(history).toContain("[truncated older context]");
 		expect(history).toContain("[tool call read id=call-1]");
 		expect(history).toContain("## Tool result (read id=call-1) [truncated]");
@@ -44,26 +50,60 @@ describe("bounded context reconstruction", () => {
 		]);
 	});
 
-	it("preserves Pi transcript instructions independently of the history budget", () => {
-		const context = toolContext("x".repeat(40_000));
+	it("budgets history after reserving every byte of the Pi transcript instructions", () => {
+		const context = toolContext("x".repeat(210_000));
 		const instructions = "  PRESERVE_SPACES  " + "π".repeat(20_000);
 		context.messages.unshift({ role: "system", content: instructions, sections: { rule: "old", removed: "obsolete" }, timestamp: 0 });
 		context.messages.push({ role: "system", content: "ADDITIONAL_RULE", sections: { rule: "NEW_RULE", removed: null }, timestamp: 4 });
-		const text = resourceText(buildPromptParts(context, true).prompt[0]);
+		const { prompt } = buildPromptParts(context, true);
+		const text = resourceText(prompt[0]);
 		expect(text).toContain(instructions);
 		expect(text).toContain("ADDITIONAL_RULE");
 		expect(text).toContain("NEW_RULE");
 		expect(text).not.toContain("obsolete");
 		expect(text).not.toContain("Tool result (undefined");
-		const history = text.slice(text.indexOf("# Prior conversation"));
-		expect(history.length).toBeLessThanOrEqual(LIMIT);
+		expect(Buffer.byteLength(text)).toBeGreaterThan(170_000);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
 	});
 
 	it("never truncates the explicit current request", () => {
-		const request = "REQUEST_START" + "q".repeat(50_000) + "REQUEST_END";
-		const context = toolContext("x".repeat(40_000));
+		const request = "REQUEST_START" + "世".repeat(50_000) + "REQUEST_END";
+		const context = toolContext("x".repeat(40_000) + "RESULT_TAIL");
+		context.systemPrompt = "π".repeat(7_000);
 		context.messages[0] = { role: "user", content: request, timestamp: 1 };
-		expect(buildPromptParts(context, true).prompt.at(-1)).toEqual({ type: "text", text: request });
+		const { prompt } = buildPromptParts(context, true);
+		expect(prompt.at(-1)).toEqual({ type: "text", text: request });
+		expect(resourceText(prompt[0])).toContain("RESULT_TAIL");
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+	});
+
+	it("drops expendable history before a request that needs the entire budget", () => {
+		const request = "r".repeat(LIMIT);
+		const context: Context = { messages: [
+			{ role: "user", content: "older", timestamp: 1 },
+			{ role: "user", content: request, timestamp: 2 },
+		] };
+		expect(buildPromptParts(context, true).prompt).toEqual([{ type: "text", text: request }]);
+	});
+
+	it("rejects text that cannot fit even with history removed instead of clipping the request", () => {
+		const context: Context = {
+			systemPrompt: "π".repeat(15_000),
+			messages: [{ role: "user", content: "世".repeat(51_000), timestamp: 1 }],
+		};
+		expect(() => buildPromptParts(context, true)).toThrow("shorten them rather than truncating the request");
+		expect(() => buildPromptParts({
+			messages: [{ role: "user", content: "🔹".repeat(46_000), timestamp: 1 }],
+		}, false)).toThrow("shorten them rather than truncating the request");
+	});
+
+	it("reserves the mandatory framing in the standalone instruction ceiling", () => {
+		const messages: Context["messages"] = [{ role: "user", content: "x", timestamp: 1 }];
+		const framing = Buffer.byteLength("# Pi session instructions\n\n\n\n---\n\n# Current Pi user request");
+		const instructions = "i".repeat(LIMIT - framing);
+		expect(promptBytes(buildPromptParts({ messages, systemPrompt: instructions.slice(1) }, true).prompt)).toBe(LIMIT);
+		expect(() => buildPromptParts({ messages, systemPrompt: instructions }, true)).toThrow("shorten them rather than truncating the request");
+		expect(() => buildPromptParts({ messages, systemPrompt: instructions + "i" }, true)).toThrow("system instructions exceed");
 	});
 
 	it.each(["parked", "warm", "fresh"] as const)("preserves batched steers and late parallel results (%s)", (mode) => {
@@ -75,7 +115,7 @@ describe("bounded context reconstruction", () => {
 		context.messages[2] = { ...result(""), content: [TOOL_IMAGE] };
 		const firstSteer = "STEER_START" + "s".repeat(40_000) + "STEER_END";
 		context.messages.push(
-			result("x".repeat(40_000) + "SECOND_TAIL", "call-2"),
+			result("x".repeat(210_000) + "SECOND_TAIL", "call-2"),
 			{ role: "system", content: "NEW_RULE", timestamp: 4 },
 			{ role: "user", content: [{ type: "text", text: firstSteer }, STEER_IMAGE], timestamp: 5 },
 			{ role: "user", content: "/plan just as text", timestamp: 6 },
@@ -83,7 +123,7 @@ describe("bounded context reconstruction", () => {
 		const { prompt } = buildPromptParts(context, mode !== "warm", mode === "warm" ? 2 : 0, mode === "parked" ? 1 : undefined);
 		const resource = resourceText(prompt[0]);
 		const history = mode === "warm" ? resource : resource.slice(resource.indexOf("# Prior conversation"));
-		expect(history.length).toBeLessThanOrEqual(LIMIT);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
 		expect(history).toContain("## Tool result (read id=call-1)");
 		expect(history).toContain("## Tool result (read id=call-2)");
 		expect(history).toContain("SECOND_TAIL");
@@ -102,9 +142,10 @@ describe("bounded context reconstruction", () => {
 
 	it("keeps a small tool result whole even when call arguments are huge", () => {
 		const context = toolContext("RESULT_OK");
-		context.messages[1] = assistant([{ type: "toolCall", id: "call-1", name: "read", arguments: { text: "x".repeat(40_000) + "ARGS_TAIL" } }]);
-		const text = resourceText(buildPromptParts(context, true).prompt[0]);
-		expect(text.length).toBeLessThanOrEqual(LIMIT);
+		context.messages[1] = assistant([{ type: "toolCall", id: "call-1", name: "read", arguments: { text: "x".repeat(210_000) + "ARGS_TAIL" } }]);
+		const { prompt } = buildPromptParts(context, true);
+		const text = resourceText(prompt[0]);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
 		expect(text).toContain("[tool call read id=call-1] [truncated]");
 		expect(text).toContain("ARGS_TAIL");
 		expect(text).toContain("## Tool result (read id=call-1)\n```\nRESULT_OK\n```");
@@ -117,9 +158,10 @@ describe("bounded context reconstruction", () => {
 			{ type: "toolCall", id: "call-1", name: "read", arguments: {} },
 			{ type: "toolCall", id: "call-2", name: "write", arguments: {} },
 		]);
-		context.messages.push(result("x".repeat(40_000) + "SECOND_TAIL", "call-2", "write"));
-		const text = resourceText(buildPromptParts(context, true).prompt[0]);
-		expect(text.length).toBeLessThanOrEqual(LIMIT);
+		context.messages.push(result("x".repeat(210_000) + "SECOND_TAIL", "call-2", "write"));
+		const { prompt } = buildPromptParts(context, true);
+		const text = resourceText(prompt[0]);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
 		for (const label of ["[tool call read id=call-1]", "[tool call write id=call-2]", "## Tool result (read id=call-1)", "## Tool result (write id=call-2)"]) expect(text).toContain(label);
 		expect(text).not.toContain("OLD_CANARY");
 		expect(text).toContain("SECOND_TAIL");
@@ -150,10 +192,12 @@ describe("bounded context reconstruction", () => {
 
 	it("does not split surrogate pairs or lose truncation fences", () => {
 		for (const name of ["read", "reads"]) {
-			const context = toolContext("😀".repeat(20_000) + "END");
-			context.messages[2] = result("😀".repeat(20_000) + "END", "call-1", name);
-			const text = resourceText(buildPromptParts(context, true).prompt[0]);
-			expect(text.length).toBeLessThanOrEqual(LIMIT);
+			const context = toolContext("");
+			context.messages[2] = result("😀".repeat(60_000) + "END", "call-1", name);
+			const { prompt } = buildPromptParts(context, true);
+			const text = resourceText(prompt[0]);
+			expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+			expect(text).toContain("[truncated]");
 			expect(text).toContain("😀END");
 			expect(text).not.toMatch(/[\uD800-\uDFFF]/u);
 			expect(text.endsWith("\n```")).toBe(true);
@@ -170,10 +214,10 @@ describe("bounded context reconstruction", () => {
 	});
 
 	it("bounds warm external deltas and explicitly sends an unseen request", () => {
-		const context = toolContext("x".repeat(40_000) + "RESULT_TAIL");
+		const context = toolContext("x".repeat(210_000) + "RESULT_TAIL");
 		const { prompt } = buildPromptParts(context, false, 0);
 		const text = resourceText(prompt[0]);
-		expect(text.length).toBeLessThanOrEqual(LIMIT);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
 		expect(text).toContain("# Context added outside the warm Antigravity session");
 		expect(text).toContain("[tool call read id=call-1]");
 		expect(text).not.toContain("ACTIVE_REQUEST");
