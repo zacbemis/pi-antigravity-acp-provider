@@ -528,7 +528,7 @@ describe("instruction updates during continuations", () => {
 
 	it("reports oversized instructions as a stream error before spawning", async () => {
 		const { runtime, connections } = setup();
-		const message = await drain(runtime.stream(model, { systemPrompt: "x".repeat(270000), messages: [user("hello")] }));
+		const message = await drain(runtime.stream(model, { systemPrompt: "π".repeat(100_000), messages: [user("hello")] }));
 		expect(message.errorMessage).toContain("system instructions exceed");
 		expect(connections).toHaveLength(0);
 	});
@@ -1019,7 +1019,7 @@ describe("context handoff transport", () => {
 			{ role: "assistant", content: [{ type: "toolCall", id: "external-call", name: "read", arguments: { path: "a.ts" } }],
 				api: model.api, provider: "other-provider", model: "external", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "toolUse", timestamp: 2 },
-			{ role: "toolResult", toolCallId: "external-call", toolName: "read", content: [{ type: "text", text: "x".repeat(40_000) + "RESULT_TAIL" }], isError: false, timestamp: 3 },
+			{ role: "toolResult", toolCallId: "external-call", toolName: "read", content: [{ type: "text", text: "π".repeat(100_000) + "RESULT_TAIL" }], isError: false, timestamp: 3 },
 			{ role: "system", content: "NEW_RULE", sections: { rule: "UPDATED_RULE" }, timestamp: 4 },
 		] });
 		const response = await drain(runtime.stream({ ...model, input: ["text", "image"] }, context, { sessionId: "handoff", apiKey: "test-key" }));
@@ -1037,7 +1037,8 @@ describe("context handoff transport", () => {
 		expect(reconstruction).toContain("[tool call read id=external-call]");
 		expect(reconstruction).toContain("## Tool result (read id=external-call)");
 		expect(reconstruction).toContain("RESULT_TAIL");
-		expect(reconstruction.slice(reconstruction.indexOf("# Prior conversation")).length).toBeLessThanOrEqual(32_000);
+		expect(Buffer.byteLength(reconstruction)).toBeGreaterThan(170_000);
+		expect(prompt.reduce((sum, block) => sum + Buffer.byteLength(block.resource?.text ?? block.text ?? ""), 0)).toBeLessThanOrEqual(180_000);
 	});
 });
 
