@@ -37,6 +37,12 @@ for await (const line of rl) {
 	if (!line.trim()) continue;
 	const message = JSON.parse(line);
 	if (!("id" in message)) {
+		if (message.method === "session/cancel") {
+			if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+				JSON.stringify({ method: message.method, sessionId: message.params.sessionId, pid: process.pid }) + "\n");
+			if (scenario === "steer-cancel-exit") process.exit(17);
+			if (scenario === "steer-cancel-hang") continue;
+		}
 		if (message.method === "session/cancel" && elicitationPromptId !== undefined) {
 			send({ jsonrpc: "2.0", id: elicitationPromptId, result: { stopReason: "cancelled" } });
 			elicitationPromptId = undefined;
@@ -50,14 +56,25 @@ for await (const line of rl) {
 			permissionPromptId = undefined;
 		}
 		if (message.method === "session/cancel" && bridgePromptId !== undefined) {
-			send({ jsonrpc: "2.0", id: bridgePromptId, result: { stopReason: "cancelled" } });
-			bridgePromptId = undefined;
+			const promptId = bridgePromptId;
+			if (scenario === "steer-cancel-race") {
+				// A natural response crosses the cancel. Don't release the tool or the
+				// old prompt can consume it before this completion reaches the client.
+				setTimeout(() => {
+					if (bridgePromptId !== promptId) return;
+					bridgePromptId = undefined;
+					send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+				}, 120);
+			} else {
+				bridgePromptId = undefined;
+				send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
+			}
 		}
 		continue;
 	}
 	const { id, method, params } = message;
 	if (process.env.FAKE_AGENT_LOG_FILE && method) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
-		JSON.stringify({ method, ...(["initialize", "session/new", "session/load", "session/resume"].includes(method) ? { params } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, mode } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}), ...(method === "session/new" ? { cwd: params.cwd } : {}) }) + "\n");
+		JSON.stringify({ method, ...(["initialize", "session/new", "session/load", "session/resume"].includes(method) ? { params } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, mode, sessionId: params.sessionId, pid: process.pid } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}), ...(method === "session/new" ? { cwd: params.cwd } : {}) }) + "\n");
 	if (id === "question-1" && method === undefined) {
 		if (elicitationPromptId === undefined) continue;
 		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
@@ -76,6 +93,8 @@ for await (const line of rl) {
 		resumeAfterPermission = undefined;
 	} else if (id === "permission-1" && method === undefined) {
 		if (permissionPromptId === undefined) continue;
+		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+			JSON.stringify({ method: "permission/continue" }) + "\n");
 		const decision = message.result?.outcome?.outcome ?? "cancelled";
 		send({
 			jsonrpc: "2.0",
@@ -429,9 +448,14 @@ for await (const line of rl) {
 						send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 					}, 250);
 				});
-			void invocation.then(async (result) => {
+			const finalInvocation = text.includes("bridge sequential")
+				? invocation.then((result) => bridgePromptId === id ? invokeMcpTool(mcpServer, "second") : result)
+				: invocation;
+			void finalInvocation.then(async (result) => {
 				if (text.includes("bridge delayed")) await new Promise((resolve) => setTimeout(resolve, 500));
 				if (bridgePromptId !== id) return;
+				if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+					JSON.stringify({ method: "bridge/continue" }) + "\n");
 				bridgePromptId = undefined;
 				if (reportUsage) usageUpdate(1800);
 				send({

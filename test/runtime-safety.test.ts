@@ -43,7 +43,9 @@ function setup(
 		connections.push(connection); return connection;
 	}, mode, store, runtimeOptions);
 	runtimes.push(runtime);
-	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { method: string; prompt?: unknown; mode?: string });
+	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
+		method: string; prompt?: unknown; mode?: string; sessionId?: string; pid?: number;
+	});
 	return { root, runtime, connections, entries };
 }
 async function drain(writer: PiEventWriter) { for await (const _event of writer.stream) void _event; return writer.message; }
@@ -534,20 +536,28 @@ describe("instruction updates during continuations", () => {
 
 describe("steering during Pi tool continuations", () => {
 	it.each([
-		["use bridge", "after"],
-		["use bridge", "before"],
-		["use bridge", "rewritten"],
-		["permission", "after"],
-		["native question", "after"],
-	] as const)("sends the steer immediately when it arrives with a %s result (%s)", async (request, order) => {
-		const { runtime, connections, entries } = setup(undefined, "default");
+		["use bridge", "after", undefined],
+		["use bridge", "before", undefined],
+		["permission", "after", undefined],
+		["native question", "after", undefined],
+		["use bridge", "after", "steer-cancel-race"],
+		["use bridge", "after", "steer-cancel-exit"],
+		["use bridge", "after", "steer-cancel-hang"],
+		["use bridge", "rewritten", undefined],
+	] as const)("delivers steering with the %s result (%s, %s)", async (request, order, scenario) => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-steering-store-")); roots.push(root);
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const remove = vi.spyOn(store, "remove");
+		const { runtime, connections, entries } = setup(scenario, request === "use bridge" ? "yolo" : "default", store);
+		const interrupted = scenario === "steer-cancel-exit" || scenario === "steer-cancel-hang";
+		const rebuilt = order === "rewritten" || interrupted;
 		const options = { sessionId: "steered", apiKey: "test-key" };
 		const original = user(request);
-		const older = order === "rewritten"
-			? Array.from({ length: 4 }, (_, index) => user(`Older untrusted context ${index}`, index - 4))
-			: [];
+		const older = [user("Older untrusted context", 0)];
 		const first = await drain(runtime.stream(model, { tools, messages: [...older, original] }, options));
 		expect(first.stopReason).toBe("toolUse");
+		const sessionId = store.get("steered")?.acpSessionId;
+		expect(sessionId).toBeTruthy();
 		const call = first.content.find((block) => block.type === "toolCall");
 		if (!call) throw new Error("missing Pi tool");
 		const resultText = request === "native question" ? '{"action":"accept","content":{"q1":"2"}}'
@@ -562,12 +572,21 @@ describe("steering during Pi tool continuations", () => {
 		};
 		const steers = request === "use bridge" ? [user("Include the image in your explanation.", 3)] : [];
 		steers.push(user("Please stop and summarize instead.", 4));
-		const continued = [original, first, ...(order === "before" ? [...steers, result] : [result, ...steers])];
+		const continued = [...(order === "rewritten" ? [] : older), original, first,
+			...(order === "before" ? [...steers, result] : [result, ...steers])];
 		const response = await drain(runtime.stream({ ...model, input: ["text", "image"] }, { tools, messages: continued }, options));
 
 		expect(response.stopReason).toBe("stop");
+		if (interrupted) expect(JSON.stringify(response.content)).toContain("rebuilding the session from Pi history");
 		const prompts = entries().filter((entry) => entry.method === "session/prompt");
 		expect(prompts).toHaveLength(2);
+		expect(entries().filter((entry) => entry.method === "session/cancel")).toEqual([
+			expect.objectContaining({ sessionId, pid: prompts[0]?.pid }),
+		]);
+		expect(entries().map((entry) => entry.method)).not.toContain("bridge/continue");
+		expect(entries().map((entry) => entry.method)).not.toContain("permission/continue");
+		expect(entries().map((entry) => entry.method)).not.toContain("elicitation/response");
+		expect(JSON.stringify(prompts[1]?.prompt)).toContain(rebuilt ? "# Prior conversation" : "# Context added outside the warm Antigravity session");
 		expect(prompts[1]?.prompt).toEqual(expect.arrayContaining([
 			{ type: "text", text: "Please stop and summarize instead." },
 			expect.objectContaining({ type: "resource", resource: expect.objectContaining({
@@ -578,8 +597,80 @@ describe("steering during Pi tool continuations", () => {
 		if (request === "use bridge") expect(prompts[1]?.prompt).toEqual(expect.arrayContaining([
 			toolImage, { type: "text", text: "Include the image in your explanation." },
 		]));
-		expect(connections).toHaveLength(2);
+		expect(connections).toHaveLength(rebuilt ? 2 : 1);
+		expect(connections[0]?.process.alive).toBe(!rebuilt);
+		if (rebuilt) {
+			expect(remove).toHaveBeenCalledWith("steered", sessionId);
+			expect(prompts[1]?.pid).not.toBe(prompts[0]?.pid);
+		} else {
+			expect(prompts[1]).toMatchObject({ pid: prompts[0]?.pid, sessionId });
+			expect(JSON.stringify(prompts[1]?.prompt)).not.toContain("Older untrusted context");
+			expect(remove).not.toHaveBeenCalled();
+			expect(store.get("steered")).toMatchObject({
+				acpSessionId: sessionId, messageCount: normalizeContext({ tools, messages: continued }).messages.length,
+			});
+			const next = await drain(runtime.stream(model, { tools, messages: [...continued, response, user("Next turn", 5)] }, options));
+			expect(next.stopReason).toBe("stop");
+			expect(entries().filter((entry) => entry.method === "session/prompt").at(-1)).toMatchObject({
+				pid: prompts[0]?.pid, sessionId, prompt: [{ type: "text", text: "Next turn" }],
+			});
+			expect(connections).toHaveLength(1);
+		}
+	});
+
+	it("does not spawn a replacement when steering is aborted while cancel is pending", async () => {
+		const { runtime, connections, entries } = setup("steer-cancel-hang");
+		const options = { sessionId: "abort-steer", apiKey: "test-key" };
+		const original = user("use bridge");
+		const first = await drain(runtime.stream(model, { tools, messages: [original] }, options));
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (!call) throw new Error("missing Pi tool");
+		const controller = new AbortController();
+		const steered = drain(runtime.stream(model, { tools, messages: [original, first, {
+			role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "Pi result" }],
+			isError: false, timestamp: 2,
+		}, user("Summarize instead.", 3)] }, { ...options, signal: controller.signal }));
+		await vi.waitFor(() => expect(entries().some((entry) => entry.method === "session/cancel")).toBe(true));
+		controller.abort();
+
+		const response = await steered;
+		expect(response.stopReason).toBe("aborted");
+		expect(response.content).toEqual([]);
+		expect(connections).toHaveLength(1);
 		expect(connections[0]?.process.alive).toBe(false);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+	});
+
+	it("only replays the second parked tool step when steering a multi-step prompt", async () => {
+		const { runtime, connections, entries } = setup();
+		const options = { sessionId: "steer-second-tool", apiKey: "test-key" };
+		const messages = [user("use bridge sequential")];
+		const run = () => drain(runtime.stream(model, { tools, messages }, options));
+		const results = ["First acknowledged result", "Second parked result"];
+		const callIds: string[] = [];
+		for (const [index, text] of results.entries()) {
+			const step = await run();
+			expect(step.stopReason).toBe("toolUse");
+			const call = step.content.find((block) => block.type === "toolCall");
+			if (!call) throw new Error("missing Pi tool");
+			callIds.push(call.id);
+			messages.push(step, {
+				role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text }],
+				isError: false, timestamp: index + 2,
+			});
+		}
+		messages.push(user("Summarize instead.", 4));
+		expect((await run()).stopReason).toBe("stop");
+		expect(connections).toHaveLength(1);
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		const delta = JSON.stringify(prompts[1]?.prompt);
+		expect(delta).toContain("# Context added outside the warm Antigravity session");
+		expect(delta).toContain(callIds[1]);
+		expect(delta).toContain(results[1]);
+		expect(delta).not.toContain(callIds[0]);
+		expect(delta).not.toContain(results[0]);
+		expect(prompts[1]?.prompt).toContainEqual({ type: "text", text: "Summarize instead." });
 	});
 });
 
