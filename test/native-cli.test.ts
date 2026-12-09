@@ -43,11 +43,12 @@ function installFakeCli(): string {
 	const executable = path.join(root, "agy with spaces");
 	fs.writeFileSync(executable, `#!${process.execPath}
 const fs = require("node:fs");
+const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(argvFile)}, JSON.stringify({
-	args: process.argv.slice(2), cwd: process.cwd(), home: process.env.GEMINI_HOME,
+	args, cwd: process.cwd(), home: process.env.GEMINI_HOME,
 	forceStorage: process.env.AGY_ACP_FORCE_FILE_STORAGE
 }) + "\\n");
-if (process.argv.slice(2).join(" ") !== "acp") process.exit(1);
+if (args[0] !== "acp" || args.length > 2 || (args.length === 2 && args[1] !== "--dangerously-skip-permissions")) process.exit(1);
 process.argv[2] = "native-cli";
 import(${JSON.stringify(fixture)});
 `, { mode: 0o700 });
@@ -59,10 +60,10 @@ function records(file: string) {
 }
 
 describe("explicit native agy ACP", () => {
-	it.skipIf(process.platform === "win32")("uses host auth and the Pi workspace and confirms the advertised default mode", async () => {
+	it.skipIf(process.platform === "win32")("uses host auth, bridges Pi tools without an MCP advertisement, and launches yolo", async () => {
 		vi.stubEnv("AGY_ACP_CLI", installFakeCli());
 		vi.stubEnv("AGY_ACP_BIN", fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url)));
-		runtime = new AntigravityRuntime(undefined, "yolo");
+		runtime = new AntigravityRuntime();
 		const { provider } = createAntigravityProvider(runtime);
 		expect(provider.id).toBe(model.provider);
 		expect(provider.getModels().every((entry) => entry.provider === model.provider)).toBe(true);
@@ -75,31 +76,75 @@ describe("explicit native agy ACP", () => {
 		const workspace = path.join(root, "workspace");
 		fs.mkdirSync(workspace);
 		runtime.setSessionCwd("native-session", workspace);
-		const result = await runtime.stream(model, {
-			messages: [{ role: "user", content: "hello", timestamp: 1 }],
-			tools: [{ name: "read", description: "Read", parameters: Type.Object({ path: Type.String() }) }],
-		}, { sessionId: "native-session", apiKey: "stale-Pi-key" }).stream.result();
+		const messages = [{ role: "user" as const, content: "use bridge", timestamp: 1 }];
+		const tools = [{ name: "echo", description: "Echo text", parameters: Type.Object({ text: Type.String() }) }];
+		const options = { sessionId: "native-session", apiKey: "stale-Pi-key" };
+		const first = await runtime.stream(model, { messages, tools }, options).stream.result();
+		expect(first.stopReason).toBe("toolUse");
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (!call) throw new Error("expected a bridged tool call");
+		expect(call).toMatchObject({ name: "echo", arguments: { text: "from gemini" } });
+		const result = await runtime.stream(model, { messages: [...messages, first, {
+			role: "toolResult", toolCallId: call.id, toolName: call.name, timestamp: 2, isError: false,
+			content: [{ type: "text", text: "Pi echoed" }],
+		}], tools }, options).stream.result();
 		expect(result.stopReason).toBe("stop");
+		expect(result.content).toContainEqual({ type: "text", text: "Pi echoed" });
 		expect((await runtime.snapshot()).processes[0]).toMatchObject({
-			modelId: model.id, confirmedAcpModeId: "default", mcpHttp: false,
-			omittedTools: [{ name: "read", reason: "Agent did not advertise MCP over HTTP" }],
+			modelId: model.id, confirmedPermissionMode: "yolo", confirmedAcpModeId: "default", mcpHttp: true,
+			omittedTools: [],
 		});
-		expect(records(argvFile).at(-1)).toEqual({ args: ["acp"], cwd: workspace, home: path.join(root, "cli-home") });
+		const argv = records(argvFile);
+		expect(argv[0]?.args).toEqual(["acp"]); // Catalog discovery does not need privileged permissions.
+		expect(argv.at(-1)).toEqual({
+			args: ["acp", "--dangerously-skip-permissions"], cwd: workspace, home: path.join(root, "cli-home"),
+		});
 		const calls = records(callsFile);
 		expect(calls.map((call) => call.method)).not.toContain("authenticate");
-		expect(calls.filter((call) => call.method === "session/new").at(-1)).toMatchObject({ params: { cwd: workspace, mcpServers: [] } });
+		expect(calls.filter((call) => call.method === "session/new").at(-1)).toMatchObject({
+			params: { cwd: workspace, mcpServers: [{ name: "pi-bridge", type: "http" }] },
+		});
 		expect(calls.find((call) => call.method === "session/prompt")?.mode).toBe("default");
 		expect(fetch).not.toHaveBeenCalled();
-		await expect(runtime.setPermissionMode("yolo")).rejects.toThrow("only the default permission mode");
 		await expect(runtime.logout()).rejects.toThrow("Sign in or switch accounts in agy");
 	});
 
-	it.skipIf(process.platform === "win32")("refuses to prompt when the native server does not offer default permission mode", async () => {
+	it.skipIf(process.platform === "win32")("relaunches when toggling yolo but switches between default and accept-edits in a warm session", async () => {
+		vi.stubEnv("AGY_ACP_CLI", installFakeCli());
+		runtime = new AntigravityRuntime(undefined, "default");
+		const active = runtime;
+		const prompt = () => active.stream(model, {
+			messages: [{ role: "user", content: "hello", timestamp: 1 }],
+		}, { sessionId: "mode-switch" }).stream.result();
+
+		expect((await prompt()).stopReason).toBe("stop");
+		expect((await runtime.snapshot()).processes[0]).toMatchObject({
+			confirmedPermissionMode: "default", confirmedAcpModeId: "default",
+		});
+		await runtime.setPermissionMode("auto_edit");
+		expect((await runtime.snapshot()).processes[0]).toMatchObject({
+			confirmedPermissionMode: "auto_edit", confirmedAcpModeId: "accept-edits",
+		});
+		expect(records(argvFile).map(({ args }) => args)).toEqual([["acp"]]);
+		await runtime.setPermissionMode("yolo");
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect((await prompt()).stopReason).toBe("stop");
+		await runtime.setPermissionMode("default");
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect((await prompt()).stopReason).toBe("stop");
+		expect(records(argvFile).map(({ args }) => args)).toEqual([
+			["acp"], ["acp", "--dangerously-skip-permissions"], ["acp"],
+		]);
+	});
+
+	it.skipIf(process.platform === "win32").each([
+		["default", "default"], ["yolo", "default"], ["auto_edit", "auto_edit"],
+	] as const)("refuses to prompt with %s when the native server cannot negotiate it", async (mode, acpPolicy) => {
 		vi.stubEnv("AGY_ACP_CLI", installFakeCli());
 		vi.stubEnv("FAKE_AGENT_MODE_IDS", "auto,plan");
-		runtime = new AntigravityRuntime();
+		runtime = new AntigravityRuntime(undefined, mode);
 		const result = await runtime.stream(model, { messages: [{ role: "user", content: "hello", timestamp: 1 }] }).stream.result();
-		expect(result.errorMessage).toMatch(/did not advertise permission mode 'default'/u);
+		expect(result.errorMessage).toContain(`did not advertise permission mode '${acpPolicy}'`);
 		expect(records(callsFile).map((call) => call.method)).not.toContain("session/prompt");
 	});
 

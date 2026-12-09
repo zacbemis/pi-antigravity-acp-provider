@@ -29,7 +29,7 @@ import {
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
 import { providerAcpDirectory, providerAcpEnvironment } from "./acp/credential-storage.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
-import { NATIVE_AUTH_GUIDANCE, resolveNativeAgy } from "./acp/native-cli.js";
+import { NATIVE_AGY_SUPPORTS_MCP_HTTP, NATIVE_AUTH_GUIDANCE, nativeAgyPermissionPolicy, resolveNativeAgy } from "./acp/native-cli.js";
 import { contextOverflow, quotaExhaustion } from "./acp/quota.js";
 import { confirmsPermissionMode, permissionModeId, unsupportedPermissionMode } from "./acp/permission-policy.js";
 import { canonicalJson } from "./acp/runtime-manifest.js";
@@ -109,6 +109,7 @@ interface Binding {
 	inferences: number;
 	toolBatchTimer: ReturnType<typeof setTimeout> | undefined;
 	bridge: PiMcpBridge | undefined;
+	mcpHttp: boolean;
 	toolFingerprint: string;
 	omittedTools: ToolOmission[];
 	turnCompletion: Promise<void> | undefined;
@@ -213,7 +214,7 @@ export class AntigravityRuntime {
 	) {
 		this.connectionFactory = connectionFactory ?? ((connectionOptions) => new AntigravityAcpConnection(connectionOptions));
 		this.ensureAgent = connectionFactory === undefined;
-		this.permissionMode = this.usesNativeCli ? "default" : permissionMode;
+		this.permissionMode = permissionMode;
 		this.toolActivityMode = options?.toolActivityMode ?? "compact";
 		this.sessionStore = this.usesNativeCli ? undefined : sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
 		this.maxBindings = positiveInt(options?.maxBindings ?? process.env.PI_ANTIGRAVITY_MAX_BINDINGS, DEFAULT_MAX_BINDINGS, 1);
@@ -474,21 +475,24 @@ export class AntigravityRuntime {
 	}
 
 	setPermissionMode(mode: PermissionMode): Promise<void> {
-		if (this.usesNativeCli && mode !== "default") {
-			return Promise.reject(new AntigravityAcpError("protocol", "Native agy ACP currently supports only the default permission mode."));
-		}
 		const change = this.modeChanges.then(async () => {
 			this.assertActive();
 			this.permissionMode = mode;
+			const acpPolicy = this.acpPermissionPolicy(mode);
 			await Promise.all([...this.resolvedBindings].map(async (binding) => {
 				if (binding.mode === mode && this.confirmedMode(binding) === mode) return;
+				// Native yolo is process-wide; an ACP mode update cannot add or remove its launch flag.
+				if (this.usesNativeCli && nativeAgyPermissionPolicy(binding.mode).skipPermissions !== nativeAgyPermissionPolicy(mode).skipPermissions) {
+					await this.invalidateBinding(binding);
+					return;
+				}
 				// Never change policy under an executing turn or leave an unsupported session alive.
-				const modeId = permissionModeId(binding.connection.getSessionState(binding.session.sessionId), mode);
+				const modeId = permissionModeId(binding.connection.getSessionState(binding.session.sessionId), acpPolicy);
 				if (!binding.turnCompletion && modeId !== undefined) {
 					binding.pendingMode = { mode, modeId };
 					try {
 						await binding.connection.setMode(binding.session.sessionId, modeId);
-						if (this.resolvedBindings.has(binding) && confirmsPermissionMode(binding.connection.getSessionState(binding.session.sessionId), mode, modeId)) {
+						if (this.resolvedBindings.has(binding) && confirmsPermissionMode(binding.connection.getSessionState(binding.session.sessionId), acpPolicy, modeId)) {
 							binding.mode = mode;
 							binding.modeId = modeId;
 							return;
@@ -542,7 +546,7 @@ export class AntigravityRuntime {
 					waitingForPermission: binding.permission !== undefined,
 					waitingForTools: binding.pendingTools.size,
 					agentVersion: binding.initialize.agentInfo?.version,
-					mcpHttp: binding.initialize.agentCapabilities?.mcpCapabilities?.http === true,
+					mcpHttp: binding.mcpHttp,
 					restored: binding.restored,
 					ignoredStdoutNoiseLines: binding.connection.process.ignoredStdoutNoiseLines,
 					...(includeStderr ? { stderrTail: binding.connection.process.stderrTail } : {}),
@@ -991,6 +995,7 @@ export class AntigravityRuntime {
 		let bridge: PiMcpBridge | undefined;
 		const epoch = this.bindingEpoch;
 		const sessionEpoch = this.sessionEpoch(key);
+		const nativeMode = this.usesNativeCli ? this.permissionMode : undefined;
 		const connection = this.createConnection({
 			cwd,
 			handlers: {
@@ -998,17 +1003,20 @@ export class AntigravityRuntime {
 				onPermission: (request) => this.requestPermission(binding, request),
 				onElicitation: (request) => this.requestElicitation(binding, request),
 			},
-		}, apiKey);
+		}, apiKey, nativeMode);
 		try {
 			const initialize = await connection.initialize(signal);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			await authenticateForCredential(connection, initialize, apiKey, signal);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			const omittedTools = initialize.agentCapabilities?.mcpCapabilities?.http === true
+			const advertisedMcpHttp = initialize.agentCapabilities?.mcpCapabilities?.http;
+			const mcpHttp = advertisedMcpHttp === true ||
+				(advertisedMcpHttp === undefined && this.usesNativeCli && NATIVE_AGY_SUPPORTS_MCP_HTTP);
+			const omittedTools = mcpHttp
 				? planToolProjection(tools)
 				: tools.filter((tool) => tool.name !== PERMISSION_TOOL_NAME && tool.name !== QUESTION_TOOL_NAME).map((tool) => ({ name: tool.name, reason: "Agent did not advertise MCP over HTTP" }));
 			let mcpServer;
-			if (tools.length > 0 && initialize.agentCapabilities?.mcpCapabilities?.http === true) {
+			if (tools.length > 0 && mcpHttp) {
 				bridge = new PiMcpBridge({
 					tools,
 					onCall: (invocation) => this.requestPiTool(binding, invocation),
@@ -1042,14 +1050,16 @@ export class AntigravityRuntime {
 			}
 			session ??= await connection.newSession(cwd, signal, mcpServers);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			const mode = this.permissionMode;
-			const modeId = permissionModeId(session, mode);
+			const mode = nativeMode ?? this.permissionMode;
+			const acpPolicy = this.acpPermissionPolicy(mode);
+			const modeId = permissionModeId(session, acpPolicy);
 			if (modeId === undefined) {
 				if (piSessionId) this.sessionStore?.remove(piSessionId);
-				throw new AntigravityAcpError("protocol", `Antigravity ${restored ? "restored" : "new"} session ${unsupportedPermissionMode(session, mode)}`);
+				const applying = mode === acpPolicy ? "" : ` while applying '${mode}'`;
+				throw new AntigravityAcpError("protocol", `Antigravity ${restored ? "restored" : "new"} session${applying} ${unsupportedPermissionMode(session, acpPolicy)}`);
 			}
 			if (sessionModes(session)?.currentModeId !== modeId) await connection.setMode(session.sessionId, modeId, signal);
-			if (!confirmsPermissionMode(connection.getSessionState(session.sessionId), mode, modeId)) {
+			if (!confirmsPermissionMode(connection.getSessionState(session.sessionId), acpPolicy, modeId)) {
 				throw new AntigravityAcpError("protocol", "Antigravity did not confirm the requested permission mode");
 			}
 			const currentModel = sessionModels(session)?.currentModelId;
@@ -1080,6 +1090,7 @@ export class AntigravityRuntime {
 				inferences: 0,
 				toolBatchTimer: undefined,
 				bridge,
+				mcpHttp,
 				toolFingerprint: piToolFingerprint(tools),
 				omittedTools,
 				turnCompletion: undefined,
@@ -1333,8 +1344,12 @@ export class AntigravityRuntime {
 		});
 	}
 
-	private confirmedMode(binding: Binding, expected = { mode: binding.mode, modeId: binding.modeId }): string | undefined {
-		return confirmsPermissionMode(binding.connection.getSessionState(binding.session.sessionId), expected.mode, expected.modeId)
+	private acpPermissionPolicy(mode: PermissionMode): PermissionMode {
+		return this.usesNativeCli ? nativeAgyPermissionPolicy(mode).acpPolicy : mode;
+	}
+
+	private confirmedMode(binding: Binding, expected = { mode: binding.mode, modeId: binding.modeId }): PermissionMode | undefined {
+		return confirmsPermissionMode(binding.connection.getSessionState(binding.session.sessionId), this.acpPermissionPolicy(expected.mode), expected.modeId)
 			? expected.mode : undefined;
 	}
 
@@ -1352,10 +1367,10 @@ export class AntigravityRuntime {
 		await this.dropBinding(binding.key, binding, true);
 	}
 
-	private createConnection(options: AntigravityConnectionOptions, apiKey?: string): AntigravityAcpConnection {
+	private createConnection(options: AntigravityConnectionOptions, apiKey?: string, nativeMode?: PermissionMode): AntigravityAcpConnection {
 		this.assertActive();
 		if (this.logoutInFlight) throw new AntigravityAcpError("auth", "Antigravity ACP logout is in progress");
-		const nativeCli = this.nativeCliPath === undefined ? undefined : resolveNativeAgy(this.nativeCliPath);
+		const nativeCli = this.nativeCliPath === undefined ? undefined : resolveNativeAgy(this.nativeCliPath, nativeMode);
 		const env = nativeCli ? { ...options.env ?? process.env } : providerAcpEnvironment(options.env);
 		if (apiKey && isGoogleLoginMarker(apiKey)) delete env.GEMINI_API_KEY;
 		const connection = this.connectionFactory({ ...options, env, ...(nativeCli ? { nativeCli } : {}) });

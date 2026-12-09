@@ -232,10 +232,6 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				return;
 			}
 			if (command === "permissions" || command.startsWith("permissions ")) {
-				if (runtime.usesNativeCli) {
-					ctx.ui.notify("Native agy ACP currently supports only the default permission mode. Use standalone ACP for other modes.", "info");
-					return;
-				}
 				let requested = command.slice("permissions".length).trim().replaceAll("-", "_");
 				if (!requested) {
 					const choices = [

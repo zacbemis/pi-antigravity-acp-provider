@@ -1,13 +1,26 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { PermissionMode } from "../config.js";
 import { AntigravityAcpError } from "./errors.js";
 
-export function resolveNativeAgy(pathSetting: string): { command: string; args: string[] } {
+// agy 1.5.25 connects to HTTP MCP servers from session/new without advertising mcpCapabilities.
+export const NATIVE_AGY_SUPPORTS_MCP_HTTP = true;
+
+export function nativeAgyPermissionPolicy(mode: PermissionMode): { acpPolicy: PermissionMode; skipPermissions: boolean } {
+	// The launch flag bypasses approval independently of the ACP mode. ACP "auto" still asks.
+	return mode === "yolo" ? { acpPolicy: "default", skipPermissions: true } : { acpPolicy: mode, skipPermissions: false };
+}
+
+export function resolveNativeAgy(pathSetting: string, mode: PermissionMode = "default"): { command: string; args: string[] } {
 	const command = pathSetting.trim();
 	if (path.isAbsolute(command)) {
 		try {
 			fs.accessSync(command, fs.constants.X_OK);
-			if (fs.statSync(command).isFile()) return { command, args: ["acp"] };
+			if (fs.statSync(command).isFile()) {
+				const args = ["acp"];
+				if (nativeAgyPermissionPolicy(mode).skipPermissions) args.push("--dangerously-skip-permissions");
+				return { command, args };
+			}
 		} catch {
 			// Report the explicit CLI configuration error instead of selecting another runtime.
 		}
