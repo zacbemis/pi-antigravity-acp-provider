@@ -3,8 +3,10 @@ import path from "node:path";
 import type { PermissionMode } from "../config.js";
 import { AntigravityAcpError } from "./errors.js";
 
-// agy 1.5.25 connects to HTTP MCP servers from session/new without advertising mcpCapabilities.
-export const NATIVE_AGY_SUPPORTS_MCP_HTTP = true;
+export function nativeAgySupportsMcpHttp(advertised: boolean | undefined): boolean {
+	// agy 1.5.25 accepts HTTP MCP without advertising it. An explicit false still opts out.
+	return advertised === undefined || advertised === true;
+}
 
 export function nativeAgyPermissionPolicy(mode: PermissionMode): { acpPolicy: PermissionMode; skipPermissions: boolean } {
 	// The launch flag bypasses approval independently of the ACP mode. ACP "auto" still asks.

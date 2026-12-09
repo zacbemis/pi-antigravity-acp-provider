@@ -951,11 +951,27 @@ describe("context handoff transport", () => {
 });
 
 describe("tool projection diagnostics", () => {
-	it.each([undefined, "no-mcp"])("reports omitted tools and their reasons (agent=%s)", async (scenario) => {
-		const { runtime } = setup(scenario);
+	it("reports tools omitted during projection", async () => {
+		const { runtime } = setup();
 		const writer = runtime.stream(model, { tools: [{ name: "unsupported", description: "bad", parameters: Type.String() }], messages: [user("hello")] }, { sessionId: "omissions", apiKey: "test-key" });
 		await drain(writer);
-		expect((await runtime.snapshot()).processes[0]?.omittedTools).toEqual([{ name: "unsupported", reason: expect.stringContaining(scenario ? "MCP over HTTP" : "not_object") }]);
+		expect((await runtime.snapshot()).processes[0]?.omittedTools).toEqual([{ name: "unsupported", reason: expect.stringContaining("not_object") }]);
+	});
+
+	it.each(["no-mcp", "no-mcp-capabilities"])("does not start a managed bridge without advertised HTTP MCP (agent=%s)", async (scenario) => {
+		const { runtime, entries } = setup(scenario);
+		const start = vi.spyOn(PiMcpBridge.prototype, "start");
+		try {
+			const result = await drain(runtime.stream(model, { tools, messages: [user("use bridge")] }, { sessionId: "omissions", apiKey: "test-key" }));
+			expect(result.stopReason).toBe("stop");
+			expect(start).not.toHaveBeenCalled();
+			expect(entries().find((entry) => entry.method === "session/new")).toMatchObject({ params: { mcpServers: [] } });
+			expect((await runtime.snapshot()).processes[0]).toMatchObject({
+				mcpHttp: false, omittedTools: [{ name: "echo", reason: "Agent did not advertise MCP over HTTP" }],
+			});
+		} finally {
+			start.mockRestore();
+		}
 	});
 
 	it("revalidates changed tools before a continuation early return", async () => {

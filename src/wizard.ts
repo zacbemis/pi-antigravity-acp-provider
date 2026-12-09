@@ -3,7 +3,7 @@ import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { NATIVE_AUTH_GUIDANCE, NATIVE_PROVIDER_ID } from "./acp/native-cli.js";
 import { ensureAntigravityAcpReady, inspectRuntimeSetup } from "./acp/setup.js";
-import { savePermissionMode, type PermissionMode } from "./config.js";
+import { permissionModeLabel, savePermissionMode, type PermissionMode } from "./config.js";
 import { PROVIDER_ID } from "./models.js";
 import type { AntigravityRuntime } from "./runtime.js";
 
@@ -16,7 +16,8 @@ export async function runSetupWizard(
 			ui.notify("Checking native agy ACP and discovering models…", "info");
 			const models = await runtime.discoverModels(undefined);
 			await modelRegistry.refresh?.({ allowNetwork: true, providers: [NATIVE_PROVIDER_ID], force: true }).catch(() => undefined);
-			ui.notify(`Native agy ACP opened a session. Models discovered: ${models.length}. Permission mode: default.`, "info");
+			const mode = permissionModeLabel(runtime.getPermissionMode());
+			ui.notify(`Native agy ACP opened a session. Models discovered: ${models.length}. Permission mode: ${mode}.`, "info");
 		} catch (error) {
 			const guidance = error instanceof AntigravityAcpError && error.code === "spawn" ? "" : `\n${NATIVE_AUTH_GUIDANCE}`;
 			ui.notify(`Native agy ACP setup failed: ${errorMessage(error)}${guidance}`, "error");

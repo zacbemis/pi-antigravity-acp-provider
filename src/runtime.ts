@@ -29,7 +29,7 @@ import {
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
 import { providerAcpDirectory, providerAcpEnvironment } from "./acp/credential-storage.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
-import { NATIVE_AGY_SUPPORTS_MCP_HTTP, NATIVE_AUTH_GUIDANCE, nativeAgyPermissionPolicy, resolveNativeAgy } from "./acp/native-cli.js";
+import { NATIVE_AUTH_GUIDANCE, nativeAgyPermissionPolicy, nativeAgySupportsMcpHttp, resolveNativeAgy } from "./acp/native-cli.js";
 import { contextOverflow, quotaExhaustion } from "./acp/quota.js";
 import { confirmsPermissionMode, permissionModeId, unsupportedPermissionMode } from "./acp/permission-policy.js";
 import { canonicalJson } from "./acp/runtime-manifest.js";
@@ -1010,8 +1010,7 @@ export class AntigravityRuntime {
 			await authenticateForCredential(connection, initialize, apiKey, signal);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const advertisedMcpHttp = initialize.agentCapabilities?.mcpCapabilities?.http;
-			const mcpHttp = advertisedMcpHttp === true ||
-				(advertisedMcpHttp === undefined && this.usesNativeCli && NATIVE_AGY_SUPPORTS_MCP_HTTP);
+			const mcpHttp = this.usesNativeCli ? nativeAgySupportsMcpHttp(advertisedMcpHttp) : advertisedMcpHttp === true;
 			const omittedTools = mcpHttp
 				? planToolProjection(tools)
 				: tools.filter((tool) => tool.name !== PERMISSION_TOOL_NAME && tool.name !== QUESTION_TOOL_NAME).map((tool) => ({ name: tool.name, reason: "Agent did not advertise MCP over HTTP" }));

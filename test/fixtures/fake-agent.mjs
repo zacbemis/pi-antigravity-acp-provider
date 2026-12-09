@@ -113,7 +113,9 @@ for await (const line of rl) {
 				agentCapabilities: {
 					loadSession: true,
 					promptCapabilities: { image: true, embeddedContext: true },
-					...(scenario === "native-cli" ? {} : { mcpCapabilities: { http: scenario !== "no-mcp" } }),
+					...(scenario === "native-cli" || scenario === "no-mcp-capabilities" ? {} : {
+						mcpCapabilities: { http: scenario !== "no-mcp" },
+					}),
 					sessionCapabilities: { resume: {} },
 				},
 			},

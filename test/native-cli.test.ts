@@ -6,6 +6,7 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerAntigravityAcp } from "../extensions/index.js";
+import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { NATIVE_AUTH_GUIDANCE, NATIVE_PROVIDER_ID } from "../src/acp/native-cli.js";
 import { createAntigravityProvider } from "../src/provider.js";
 import { projectModels } from "../src/models.js";
@@ -14,6 +15,7 @@ import { runSetupWizard } from "../src/wizard.js";
 
 const model = { ...projectModels([{ modelId: "gemini-test", name: "Gemini Test" }])[0]!, provider: "antigravity-acp-cli" };
 const fixture = new URL("./fixtures/fake-agent.mjs", import.meta.url).href;
+const echoTools = [{ name: "echo", description: "Echo text", parameters: Type.Object({ text: Type.String() }) }];
 let root: string;
 let callsFile: string;
 let argvFile: string;
@@ -39,7 +41,7 @@ afterEach(async () => {
 	fs.rmSync(root, { recursive: true, force: true });
 });
 
-function installFakeCli(): string {
+function installFakeCli(scenario: "native-cli" | "no-mcp" = "native-cli"): string {
 	const executable = path.join(root, "agy with spaces");
 	fs.writeFileSync(executable, `#!${process.execPath}
 const fs = require("node:fs");
@@ -49,7 +51,7 @@ fs.appendFileSync(${JSON.stringify(argvFile)}, JSON.stringify({
 	forceStorage: process.env.AGY_ACP_FORCE_FILE_STORAGE
 }) + "\\n");
 if (args[0] !== "acp" || args.length > 2 || (args.length === 2 && args[1] !== "--dangerously-skip-permissions")) process.exit(1);
-process.argv[2] = "native-cli";
+process.argv[2] = ${JSON.stringify(scenario)};
 import(${JSON.stringify(fixture)});
 `, { mode: 0o700 });
 	return executable;
@@ -77,9 +79,8 @@ describe("explicit native agy ACP", () => {
 		fs.mkdirSync(workspace);
 		runtime.setSessionCwd("native-session", workspace);
 		const messages = [{ role: "user" as const, content: "use bridge", timestamp: 1 }];
-		const tools = [{ name: "echo", description: "Echo text", parameters: Type.Object({ text: Type.String() }) }];
 		const options = { sessionId: "native-session", apiKey: "stale-Pi-key" };
-		const first = await runtime.stream(model, { messages, tools }, options).stream.result();
+		const first = await runtime.stream(model, { messages, tools: echoTools }, options).stream.result();
 		expect(first.stopReason).toBe("toolUse");
 		const call = first.content.find((block) => block.type === "toolCall");
 		if (!call) throw new Error("expected a bridged tool call");
@@ -87,7 +88,7 @@ describe("explicit native agy ACP", () => {
 		const result = await runtime.stream(model, { messages: [...messages, first, {
 			role: "toolResult", toolCallId: call.id, toolName: call.name, timestamp: 2, isError: false,
 			content: [{ type: "text", text: "Pi echoed" }],
-		}], tools }, options).stream.result();
+		}], tools: echoTools }, options).stream.result();
 		expect(result.stopReason).toBe("stop");
 		expect(result.content).toContainEqual({ type: "text", text: "Pi echoed" });
 		expect((await runtime.snapshot()).processes[0]).toMatchObject({
@@ -107,6 +108,19 @@ describe("explicit native agy ACP", () => {
 		expect(calls.find((call) => call.method === "session/prompt")?.mode).toBe("default");
 		expect(fetch).not.toHaveBeenCalled();
 		await expect(runtime.logout()).rejects.toThrow("Sign in or switch accounts in agy");
+	});
+
+	it.skipIf(process.platform === "win32")("respects an explicit HTTP MCP opt-out by the native CLI", async () => {
+		vi.stubEnv("AGY_ACP_CLI", installFakeCli("no-mcp"));
+		runtime = new AntigravityRuntime();
+		const result = await runtime.stream(model, {
+			messages: [{ role: "user", content: "use bridge", timestamp: 1 }], tools: echoTools,
+		}, { sessionId: "native-no-mcp" }).stream.result();
+		expect(result.stopReason).toBe("stop");
+		expect(records(callsFile).find((call) => call.method === "session/new")).toMatchObject({ params: { mcpServers: [] } });
+		expect((await runtime.snapshot()).processes[0]).toMatchObject({
+			mcpHttp: false, omittedTools: [{ name: "echo", reason: "Agent did not advertise MCP over HTTP" }],
+		});
 	});
 
 	it.skipIf(process.platform === "win32")("relaunches when toggling yolo but switches between default and accept-edits in a warm session", async () => {
@@ -135,6 +149,38 @@ describe("explicit native agy ACP", () => {
 		expect(records(argvFile).map(({ args }) => args)).toEqual([
 			["acp"], ["acp", "--dangerously-skip-permissions"], ["acp"],
 		]);
+	});
+
+	it.skipIf(process.platform === "win32")("closes the yolo process with a parked tool call before continuing under default", async () => {
+		vi.stubEnv("AGY_ACP_CLI", installFakeCli());
+		const connections: AntigravityAcpConnection[] = [];
+		runtime = new AntigravityRuntime((options) => {
+			const connection = new AntigravityAcpConnection(options);
+			connections.push(connection);
+			return connection;
+		});
+		const messages = [{ role: "user" as const, content: "use bridge", timestamp: 1 }];
+		const options = { sessionId: "parked-mode-switch" };
+		const first = await runtime.stream(model, { messages, tools: echoTools }, options).stream.result();
+		expect(first.stopReason).toBe("toolUse");
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (!call) throw new Error("expected a bridged tool call");
+		expect((await runtime.snapshot()).processes[0]).toMatchObject({ confirmedPermissionMode: "yolo", waitingForTools: 1 });
+		expect(connections[0]?.process.alive).toBe(true);
+
+		await runtime.setPermissionMode("default");
+		expect(connections[0]?.process.alive).toBe(false);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		const result = await runtime.stream(model, { messages: [...messages, first, {
+			role: "toolResult", toolCallId: call.id, toolName: call.name, timestamp: 2, isError: false,
+			content: [{ type: "text", text: "Late tool result" }],
+		}], tools: echoTools }, options).stream.result();
+		expect(result.stopReason).toBe("stop");
+		expect(records(argvFile).map(({ args }) => args)).toEqual([["acp", "--dangerously-skip-permissions"], ["acp"]]);
+		const prompts = records(callsFile).filter((call) => call.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		expect(JSON.stringify(prompts[1]?.prompt)).toContain("Late tool result");
+		expect((await runtime.snapshot()).processes[0]).toMatchObject({ confirmedPermissionMode: "default" });
 	});
 
 	it.skipIf(process.platform === "win32").each([
@@ -190,19 +236,24 @@ describe("explicit native agy ACP", () => {
 		expect(fs.existsSync(path.join(root, "pi", "antigravity-acp-provider", "gemini"))).toBe(false);
 	});
 
-	it.skipIf(process.platform === "win32")("refreshes Pi's model catalog on native CLI setup and omits auth guidance on spawn errors", async () => {
+	it.skipIf(process.platform === "win32").each([
+		["yolo", "yolo"], ["default", "default"], ["auto_edit", "auto-edit"],
+	] as const)("refreshes Pi's model catalog on native CLI setup and reports %s", async (mode, label) => {
 		vi.stubEnv("AGY_ACP_CLI", installFakeCli());
-		runtime = new AntigravityRuntime();
+		runtime = new AntigravityRuntime(undefined, mode);
 		const notify = vi.fn();
 		const refresh = vi.fn().mockResolvedValue({ aborted: false, errors: new Map() });
 		await runSetupWizard({ ui: { notify }, modelRegistry: { refresh } } as never, runtime);
 		expect(refresh).toHaveBeenCalledWith({ allowNetwork: true, providers: [NATIVE_PROVIDER_ID], force: true });
-		expect(notify).toHaveBeenCalledWith(expect.stringContaining("Models discovered:"), "info");
+		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("Models discovered:"), "info");
+		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining(`Permission mode: ${label}.`), "info");
+	});
 
-		await runtime.close();
+	it.skipIf(process.platform === "win32")("omits native auth guidance on spawn errors", async () => {
 		vi.stubEnv("AGY_ACP_CLI", "/nonexistent/agy");
 		runtime = new AntigravityRuntime();
-		notify.mockClear();
+		const notify = vi.fn();
+		const refresh = vi.fn();
 		await runSetupWizard({ ui: { notify }, modelRegistry: { refresh } } as never, runtime);
 		expect(notify).toHaveBeenLastCalledWith(
 			expect.stringContaining("AGY_ACP_CLI must be the absolute path"),
