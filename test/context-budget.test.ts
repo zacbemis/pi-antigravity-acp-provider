@@ -309,4 +309,36 @@ describe("slash command neutralization", () => {
 		const context: Context = { messages: [{ role: "user", content: "/logout", timestamp: 1 }] };
 		expect(buildPromptParts(context, false, 0).prompt).toEqual([{ type: "text", text: `${ZWSP}/logout` }]);
 	});
+
+	it("includes optional tool parameter reference on fresh turns only when budget allows", () => {
+		const ref = "# Pi bridged MCP tool parameters\n- pi_edit: {path: string, edits: {oldText: string, newText: string}[]}";
+		const fresh = buildPromptParts(
+			{ systemPrompt: "RULES", messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			true,
+			undefined,
+			undefined,
+			ref,
+		);
+		expect(resourceText(fresh.prompt[0])).toContain(ref);
+
+		const warm = buildPromptParts(
+			{ systemPrompt: "RULES", messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			false,
+			0,
+			undefined,
+			ref,
+		);
+		expect(warm.prompt).toEqual([{ type: "text", text: "hi" }]);
+
+		// Does not fail when the request already uses the entire budget.
+		const fullRequest = "r".repeat(LIMIT);
+		const tight = buildPromptParts(
+			{ messages: [{ role: "user", content: fullRequest, timestamp: 1 }] },
+			true,
+			undefined,
+			undefined,
+			ref,
+		);
+		expect(tight.prompt).toEqual([{ type: "text", text: fullRequest }]);
+	});
 });

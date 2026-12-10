@@ -784,7 +784,7 @@ export class AntigravityRuntime {
 					unseenStart += 1;
 				}
 				const parts = adaptPromptToCapabilities(
-					buildPromptParts(context, fresh, unseenStart, replayFrom),
+					buildPromptParts(context, fresh, unseenStart, replayFrom, binding.bridge?.toolParameterSummary()),
 					binding.initialize,
 				);
 				await this.modeChanges;

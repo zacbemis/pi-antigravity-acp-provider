@@ -72,6 +72,7 @@ export function buildPromptParts(
 	fresh: boolean,
 	unseenStart?: number,
 	replayFrom?: number,
+	toolReference?: string,
 ): PromptParts {
 	const latestIndex = findLatestUserIndex(context.messages);
 	if (latestIndex < 0) throw new AntigravityAcpError("invalid_input", "No user message to send to Antigravity ACP");
@@ -130,20 +131,35 @@ export function buildPromptParts(
 	};
 
 	const instructions = fresh ? currentSystemInstructions(context) : "";
-	const instructionSection = instructions ? INSTRUCTION_PREFIX + instructions : "";
+	const baseInstructionSection = instructions ? INSTRUCTION_PREFIX + instructions : "";
 	const tailBytes = (blocks: ContentBlock[]) => blocks.reduce((bytes, block) =>
 		bytes + (block.type === "text" ? utf8Bytes(block.text) : 0), 0);
-	const instructionBytes = utf8Bytes(instructionSection);
+	const baseInstructionBytes = utf8Bytes(baseInstructionSection);
 	const withoutHistory = tail(Boolean(instructions));
-	if (instructionBytes + tailBytes(withoutHistory) > MAX_PROMPT_BYTES) {
+	if (baseInstructionBytes + tailBytes(withoutHistory) > MAX_PROMPT_BYTES) {
 		throw new AntigravityAcpError("invalid_input", `Pi instructions and current request do not fit in ${MAX_PROMPT_BYTES} bytes; shorten them rather than truncating the request`);
 	}
-	const withHistory = tail(true);
-	const historyBudget = MAX_PROMPT_BYTES - instructionBytes - tailBytes(withHistory) -
-		(instructions ? utf8Bytes(REQUEST_BOUNDARY) : 0);
-	const history = boundedSection(fresh ? HISTORY_HEADING : DELTA_HEADING, entries, historyBudget);
-	const contextText = [instructionSection, history].filter(Boolean).join(REQUEST_BOUNDARY);
-	const prompt = history ? withHistory : withoutHistory;
+	const assemble = (section: string): { contextText: string; prompt: ContentBlock[] } => {
+		const noHistory = section === baseInstructionSection ? withoutHistory : tail(Boolean(section));
+		const withHistory = tail(true);
+		const historyBudget = MAX_PROMPT_BYTES - utf8Bytes(section) - tailBytes(withHistory) -
+			(section ? utf8Bytes(REQUEST_BOUNDARY) : 0);
+		const history = boundedSection(fresh ? HISTORY_HEADING : DELTA_HEADING, entries, historyBudget);
+		const contextText = [section, history].filter(Boolean).join(REQUEST_BOUNDARY);
+		return { contextText, prompt: history ? withHistory : noHistory };
+	};
+	let built: { contextText: string; prompt: ContentBlock[] } | undefined;
+	if (fresh && toolReference) {
+		const candidate = baseInstructionSection ? `${baseInstructionSection}\n\n${toolReference}` : toolReference;
+		if (utf8Bytes(candidate) + tailBytes(tail(true)) <= MAX_PROMPT_BYTES) {
+			try {
+				built = assemble(candidate);
+			} catch (error) {
+				if (!(error instanceof AntigravityAcpError)) throw error;
+			}
+		}
+	}
+	const { contextText, prompt } = built ?? assemble(baseInstructionSection);
 	if (contextText) prompt.unshift(contextResource(fresh ? "context" : "external-delta", contextText));
 	if (prompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
 	return { prompt, messageCount: context.messages.length };
