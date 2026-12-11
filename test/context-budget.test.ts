@@ -50,6 +50,26 @@ describe("bounded context reconstruction", () => {
 		]);
 	});
 
+	it("does not trim an active tool result to make room for the optional tool reference", () => {
+		const body = `RESULT_START${"x".repeat(5_000)}RESULT_END`;
+		const ref = `# Pi bridged MCP tool parameters\n${"s".repeat(4_000)}`;
+		const context = toolContext(body);
+		context.messages[0] = { role: "user", content: "r".repeat(173_000), timestamp: 1 };
+
+		const baseline = buildPromptParts(context, true).prompt;
+		expect(resourceText(baseline[0])).toContain(body);
+
+		const tight = buildPromptParts(context, true, undefined, undefined, ref).prompt;
+		expect(resourceText(tight[0])).toBe(resourceText(baseline[0]));
+		expect(tight.slice(1)).toEqual(baseline.slice(1));
+
+		context.messages[0] = { role: "user", content: "Continue with that result", timestamp: 1 };
+		const roomy = buildPromptParts(context, true, undefined, undefined, ref).prompt;
+		expect(resourceText(roomy[0])).toContain(ref);
+		expect(resourceText(roomy[0])).toContain(body);
+		expect(promptBytes(roomy)).toBeLessThanOrEqual(LIMIT);
+	});
+
 	it("budgets history after reserving every byte of the Pi transcript instructions", () => {
 		const context = toolContext("x".repeat(210_000));
 		const instructions = "  PRESERVE_SPACES  " + "π".repeat(20_000);
