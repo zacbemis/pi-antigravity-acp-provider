@@ -204,7 +204,9 @@ for await (const line of rl) {
 		// agy writes a conversation store per new session; opt-in, and only under an explicit GEMINI_HOME.
 		const conversations = process.env.FAKE_AGENT_CONVERSATIONS && process.env.GEMINI_HOME?.trim()
 			? path.join(process.env.GEMINI_HOME, "antigravity-acp", "conversations") : undefined;
-		const sessionId = conversations && process.env.FAKE_AGENT_CONVERSATIONS === "uuid" ? randomUUID() : "fake-session";
+		const sessionId = scenario === "failed-replacement" || scenario === "provisional-refusal"
+			? "provisional-session"
+			: conversations && process.env.FAKE_AGENT_CONVERSATIONS === "uuid" ? randomUUID() : "fake-session";
 		if (conversations) {
 			fs.mkdirSync(conversations, { recursive: true });
 			for (const suffix of [".db", ".db-shm", ".db-wal"]) fs.writeFileSync(path.join(conversations, sessionId + suffix), "");
@@ -244,6 +246,10 @@ for await (const line of rl) {
 			},
 		});
 	} else if (method === "session/resume" || method === "session/load") {
+		if (scenario === "failed-replacement" || scenario === "provisional-refusal") {
+			send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Restore unavailable" } });
+			continue;
+		}
 		send({
 			jsonrpc: "2.0",
 			id,
@@ -292,6 +298,7 @@ for await (const line of rl) {
 		}
 		send({ jsonrpc: "2.0", id, result: {} });
 	} else if (method === "session/prompt") {
+		if (scenario === "failed-replacement") process.exit(1);
 		const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 		// agy runs these slash commands itself instead of prompting the model.
 		const joined = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("").trim();
@@ -317,7 +324,7 @@ for await (const line of rl) {
 		// to repeat completed actions. Model that instruction rather than treating
 		// scenario keywords in the replayed request as a fresh tool invocation.
 		const continuing = params.prompt.some((block) => block.type === "text" && block.text.includes("Continue the current Pi user request"));
-		if (continuing && scenario?.startsWith("late-")) {
+		if (continuing && (scenario?.startsWith("late-") || scenario === "recover-tool-result")) {
 			const results = params.prompt.filter((block) => block.type === "resource").map((block) => block.resource.text).join("\n");
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
 				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: results } } } });

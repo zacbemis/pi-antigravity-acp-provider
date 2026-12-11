@@ -334,7 +334,7 @@ describe("model selection integration", () => {
 		} finally { await offline.close(); }
 	});
 
-	it("discards both warm and saved bindings after a partial selection, then safely retries the original model", async () => {
+	it("invalidates the checkpoint after a partial selection, then safely retries the original model", async () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-selection-recovery-"));
 		const store = new AcpSessionStore(path.join(directory, "sessions.json"));
 		const connections: AntigravityAcpConnection[] = [];
@@ -358,7 +358,7 @@ describe("model selection integration", () => {
 			const failed = await runtime.stream(modelB, next, { ...options, reasoning: "low" }).stream.result();
 			expect(failed.stopReason).toBe("error");
 			expect((await runtime.snapshot()).bindings).toBe(0);
-			expect(store.get(options.sessionId)).toBeUndefined();
+			expect(store.get(options.sessionId)?.continuity).toBe("in-flight");
 			expect(connections[0]?.process.alive).toBe(false);
 			const retry = await runtime.stream(modelA, next, options).stream.result();
 			expect(retry.content).toEqual([{ type: "text", text: "gemini-a/high" }]);

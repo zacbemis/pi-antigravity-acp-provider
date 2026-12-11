@@ -204,13 +204,33 @@ describe("bounded context reconstruction", () => {
 		}
 	});
 
-	it("records omitted images in older tool-result history", () => {
+	it("preserves images in older user and tool-result history when within budget", () => {
 		const context = toolContext("");
-		context.messages[2] = { ...result(""), content: [IMAGE] };
+		context.messages[2] = { ...result(""), content: [TOOL_IMAGE] };
 		context.messages.push(assistant([{ type: "text", text: "Done" }]), { role: "user", content: "NEW_REQUEST", timestamp: 5 });
 		const { prompt } = buildPromptParts(context, true);
-		expect(resourceText(prompt[0])).toContain("[image omitted]");
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(resourceText(prompt[0])).toContain("[image attached below]");
+		expect(prompt.filter((block) => block.type === "image")).toEqual([IMAGE, TOOL_IMAGE]);
+	});
+
+	it("drops older historical images when they exceed the replay budget", () => {
+		const context: Context = {
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "OLD_USER" }, IMAGE], timestamp: 1 },
+				assistant([{ type: "toolCall", id: "call-1", name: "read", arguments: {} }]),
+				{ ...result("x".repeat(190_000) + "RECENT_TAIL"), content: [{ type: "text", text: "x".repeat(190_000) + "RECENT_TAIL" }, TOOL_IMAGE] },
+				assistant([{ type: "text", text: "Done" }]),
+				{ role: "user", content: "NEW_REQUEST", timestamp: 5 },
+			],
+		};
+		const { prompt } = buildPromptParts(context, true);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(resourceText(prompt[0])).toContain("[truncated older context]");
+		expect(resourceText(prompt[0])).toContain("Done");
+		expect(resourceText(prompt[0])).not.toContain("OLD_USER");
 		expect(prompt.filter((block) => block.type === "image")).toEqual([]);
+		expect(prompt.at(-1)).toEqual({ type: "text", text: "NEW_REQUEST" });
 	});
 
 	it("bounds warm external deltas and explicitly sends an unseen request", () => {

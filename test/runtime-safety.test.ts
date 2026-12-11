@@ -547,7 +547,7 @@ describe("steering during Pi tool continuations", () => {
 	] as const)("delivers steering with the %s result (%s, %s)", async (request, order, scenario) => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-steering-store-")); roots.push(root);
 		const store = new AcpSessionStore(path.join(root, "sessions.json"));
-		const remove = vi.spyOn(store, "remove");
+		const markInFlight = vi.spyOn(store, "markInFlight");
 		const { runtime, connections, entries } = setup(scenario, request === "use bridge" ? "yolo" : "default", store);
 		const interrupted = scenario === "steer-cancel-exit" || scenario === "steer-cancel-hang";
 		const rebuilt = order === "rewritten" || interrupted;
@@ -556,7 +556,8 @@ describe("steering during Pi tool continuations", () => {
 		const older = [user("Older untrusted context", 0)];
 		const first = await drain(runtime.stream(model, { tools, messages: [...older, original] }, options));
 		expect(first.stopReason).toBe("toolUse");
-		const sessionId = store.get("steered")?.acpSessionId;
+		expect(store.get("steered")).toBeUndefined();
+		const sessionId = entries().find((entry) => entry.method === "session/prompt")?.sessionId;
 		expect(sessionId).toBeTruthy();
 		const call = first.content.find((block) => block.type === "toolCall");
 		if (!call) throw new Error("missing Pi tool");
@@ -600,13 +601,13 @@ describe("steering during Pi tool continuations", () => {
 		expect(connections).toHaveLength(rebuilt ? 2 : 1);
 		expect(connections[0]?.process.alive).toBe(!rebuilt);
 		if (rebuilt) {
-			expect(remove).toHaveBeenCalledWith("steered", sessionId);
+			expect(markInFlight).toHaveBeenCalledWith("steered", sessionId);
 			expect(prompts[1]?.pid).not.toBe(prompts[0]?.pid);
 		} else {
 			expect(prompts[1]).toMatchObject({ pid: prompts[0]?.pid, sessionId });
 			expect(JSON.stringify(prompts[1]?.prompt)).not.toContain("Older untrusted context");
-			expect(remove).not.toHaveBeenCalled();
 			expect(store.get("steered")).toMatchObject({
+				continuity: "committed",
 				acpSessionId: sessionId, messageCount: normalizeContext({ tools, messages: continued }).messages.length,
 			});
 			const next = await drain(runtime.stream(model, { tools, messages: [...continued, response, user("Next turn", 5)] }, options));
@@ -1010,7 +1011,7 @@ describe("quota exhaustion", () => {
 });
 
 describe("context handoff transport", () => {
-	it("sends active text/images and bounded labelled results through the ACP child", async () => {
+	it("sends active text/images and complete labelled results through the ACP child", async () => {
 		const { runtime, entries } = setup();
 		const image = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
 		const context = normalizeContext({ messages: [
@@ -1338,6 +1339,53 @@ describe("bridged update cleanliness and generated skill cleanup", () => {
 });
 
 describe("closed connection eviction and retry recovery", () => {
+	it("keeps the last confirmed mapping when restore fails and its replacement helper exits", async () => {
+		const initial = setup();
+		const store = new AcpSessionStore(path.join(initial.root, "sessions.json"));
+		const first = setup(undefined, "default", store);
+		const history = [user("EARLY_MARKER" + "x".repeat(40_000))];
+		const done = await turn(first.runtime, history);
+		expect(done.stopReason).toBe("stop");
+		const previous = store.get("safety");
+		expect(previous?.continuity).toBe("committed");
+		await first.runtime.close();
+		const failed = setup("failed-replacement", "default", store);
+		expect((await turn(failed.runtime, [...history, done, user("continue", 2)])).stopReason).toBe("error");
+		const methods = failed.entries().map(e => e.method);
+		expect(methods).toContain("session/new");
+		expect(methods).toContain("session/load");
+		expect(JSON.stringify(failed.entries().find(e => e.method === "session/prompt")?.prompt)).toContain("EARLY_MARKER");
+		expect(store.get("safety")).toEqual(previous);
+	});
+
+	it("does not promote or commit a provisional replacement when its first turn is refused", async () => {
+		const initial = setup();
+		const store = new AcpSessionStore(path.join(initial.root, "sessions.json"));
+		const first = setup(undefined, "yolo", store);
+		const history = [user("hello")];
+		const done = await turn(first.runtime, history, "provisional-refusal");
+		expect(done.stopReason).toBe("stop");
+		const previous = store.get("provisional-refusal");
+		expect(previous?.continuity).toBe("committed");
+		await first.runtime.close();
+
+		const next = setup("provisional-refusal", "yolo", store);
+		const retry = [...history, done, user("quota until 1", 2)];
+		const refused = await turn(next.runtime, retry, "provisional-refusal");
+		expect(refused.errorMessage).toMatch(/^Antigravity quota exceeded/u);
+		expect((await next.runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("provisional-refusal")).toEqual(previous);
+
+		const recovered = await turn(next.runtime, retry, "provisional-refusal");
+		expect(recovered.stopReason).toBe("stop");
+		expect(recovered.content).toEqual([{ type: "text", text: "copies: 1" }]);
+		expect(store.get("provisional-refusal")).toMatchObject({
+			continuity: "committed",
+			acpSessionId: "provisional-session",
+			messageCount: retry.length,
+		});
+	});
+
 	it("evicts a timed-out binding even if process.alive lingers after close() and recovers on Pi retry", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-retry-eviction-"));
 		roots.push(root);
@@ -1394,7 +1442,7 @@ describe("closed connection eviction and retry recovery", () => {
 				{ type: "text", text: "Hello" },
 			]);
 			expect(connections).toHaveLength(2);
-			expect((await runtime.snapshot()).processes[0]?.restored).toBe(true);
+			expect((await runtime.snapshot()).processes[0]?.restored).toBe(false);
 		} finally {
 			await Promise.allSettled(realCloses.map((close) => close()));
 		}
@@ -1468,7 +1516,7 @@ describe("closed connection eviction and retry recovery", () => {
 		expect(connections[0]?.process.alive).toBe(false);
 	});
 
-	it("commits consumed tool continuation context before awaiting prompt completion so retry does not resend external-delta or user prompt", async () => {
+	it("replays an interrupted tool result as history without advancing the saved cursor", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-tool-continuation-retry-"));
 		roots.push(root);
 		const log = path.join(root, "calls.jsonl");
@@ -1477,7 +1525,7 @@ describe("closed connection eviction and retry recovery", () => {
 		const runtime = new AntigravityRuntime((options) => new AntigravityAcpConnection({
 			...options,
 			command: process.execPath,
-			args: [fakeAgent],
+			args: [fakeAgent, "recover-tool-result"],
 			env: { ...process.env, FAKE_AGENT_LOG_FILE: log },
 			promptIdleTimeoutMs: 80,
 		}), "yolo", store);
@@ -1511,20 +1559,16 @@ describe("closed connection eviction and retry recovery", () => {
 		const stalled = await drain(runtime.stream(model, contContext, { sessionId: "cont-retry", apiKey: "test-key" }));
 		expect(stalled.stopReason).toBe("error");
 		expect(stalled.errorMessage).toContain("timed out");
-		expect(store.get("cont-retry")?.messageCount).toBe(contContext.messages.length);
+		expect(store.get("cont-retry")).toBeUndefined();
 
-		// Retry on the restored session must send only WARM_CONTINUATION without external-delta or duplicate user prompt.
+		// The retry reconstructs from Pi, including the result already produced.
 		const retried = await drain(runtime.stream(model, contContext, { sessionId: "cont-retry", apiKey: "test-key" }));
 		expect(retried.stopReason).toBe("stop");
 		const prompts = fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean)
 			.map((line) => JSON.parse(line) as { method: string; prompt?: Array<{ type: string; text?: string }> })
 			.filter((entry) => entry.method === "session/prompt");
 		expect(prompts).toHaveLength(2);
-		expect(prompts[1]?.prompt).toEqual([
-			{
-				type: "text",
-				text: "Continue the current Pi user request already given in this session. Incorporate the latest tool results without repeating completed tool actions.",
-			},
-		]);
+		expect(JSON.stringify(prompts[1]?.prompt)).toContain("bridge-output-payload");
+		expect(store.get("cont-retry")).toMatchObject({ continuity: "committed", messageCount: contContext.messages.length });
 	});
 });

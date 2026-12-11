@@ -4,6 +4,8 @@ import { resolvePiAgentDir } from "../config.js";
 import { withStoreLock } from "./store-lock.js";
 
 export interface SavedSessionRecord {
+	/** Legacy records have no confirmed turn boundary. */
+	continuity?: "committed" | "in-flight";
 	piSessionId: string;
 	acpSessionId: string;
 	acpModelId: string;
@@ -37,6 +39,16 @@ export class AcpSessionStore {
 			records.push(record);
 			records.sort((left, right) => right.lastActive - left.lastActive);
 			this.write(records.slice(0, MAX_RECORDS));
+		});
+	}
+
+	markInFlight(piSessionId: string, acpSessionId: string): void {
+		withStoreLock(this.file, () => {
+			const records = this.read();
+			const checkpoint = records.find((record) => record.piSessionId === piSessionId && record.acpSessionId === acpSessionId);
+			if (checkpoint?.continuity !== "committed") return;
+			checkpoint.continuity = "in-flight";
+			this.write(records);
 		});
 	}
 
