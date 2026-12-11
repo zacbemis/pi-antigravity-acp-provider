@@ -181,7 +181,7 @@ Every run captures the returned `conversation_id`, so a follow-up can pick up th
 
 Artifacts and task logs are read from the Antigravity state root (`~/.gemini/antigravity-acp`, overridable with `PI_ANTIGRAVITY_ACP_STATE_DIR`). Both surfaces are read-only: nothing is created or modified, and symlinks that resolve outside the conversation directory are dropped. Task liveness comes from one batched `lsof` call; when `lsof` is unavailable the list reports liveness as unknown instead of guessing.
 
-A background run lives and dies with the Pi session. `/new`, `/fork`, `/resume` and `/reload` tear down the extension instance, so in-flight runs are stopped and their answers are not delivered. `background` is refused in print and JSON modes, which cannot receive a later message.
+A background run lives and dies with the Pi session. `/new`, `/fork`, `/resume` and `/reload` tear down the extension instance, so in-flight runs are stopped. Each run is written to a small ledger (`background-runs.json` next to the provider config) and removed once its answer is delivered, so the next session can tell you which runs a restart interrupted and what they were asked to do — `/antigravity-acp runs` lists them too. The answer itself is not recovered: keeping an orphan `agy` process alive would leave an agent running and spending quota with nobody able to see or stop it, so a restart stops the run and reports it instead. `background` is refused in print and JSON modes, which cannot receive a later message.
 
 ## Reliability & diagnostics
 

@@ -5,6 +5,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { formatBackgroundResult, MAX_DELIVERY_CHARS } from "../src/tasks/deliver.js";
 import { buildConversationDigest, writeTranscriptFile } from "../src/tasks/ask.js";
+import {
+	forgetRun,
+	listRunRecords,
+	markInterruptedRuns,
+	recordRunFinished,
+	recordRunStart,
+} from "../src/tasks/ledger.js";
 import { listArtifacts, listTaskLogs, probeLiveness, resolveAgyStateRoot } from "../src/tasks/paths.js";
 import { BackgroundRegistry, MAX_CONCURRENT } from "../src/tasks/registry.js";
 
@@ -196,5 +203,52 @@ describe("writeTranscriptFile", () => {
 			await rm(first, { force: true });
 			await rm(second, { force: true });
 		}
+	});
+});
+
+
+describe("background run ledger", () => {
+	let ledger: string;
+
+	beforeEach(async () => {
+		const root = await mkdtemp(path.join(os.tmpdir(), "acp-ledger-"));
+		ledger = path.join(root, "background-runs.json");
+	});
+
+	it("records a run as running and forgets it on request", () => {
+		recordRunStart({ id: "bg_1", prompt: "do the thing" }, ledger);
+		expect(listRunRecords(ledger).map((record) => record.id)).toEqual(["bg_1"]);
+		expect(listRunRecords(ledger)[0]?.status).toBe("running");
+		expect(forgetRun("bg_1", ledger)).toBe(true);
+		expect(listRunRecords(ledger)).toEqual([]);
+	});
+
+	it("marks only runs left running by a dead process as interrupted", () => {
+		recordRunStart({ id: "bg_dead", prompt: "lost one" }, ledger);
+		recordRunStart({ id: "bg_done", prompt: "finished one" }, ledger);
+		recordRunFinished("bg_done", ledger);
+
+		const interrupted = markInterruptedRuns(ledger);
+		expect(interrupted.map((record) => record.id)).toEqual(["bg_dead"]);
+
+		const after = listRunRecords(ledger);
+		expect(after.find((record) => record.id === "bg_dead")?.status).toBe("interrupted");
+		expect(after.find((record) => record.id === "bg_done")?.status).toBe("done");
+		expect(markInterruptedRuns(ledger)).toEqual([]);
+	});
+
+	it("keeps the prompt so an interrupted run can be re-run", () => {
+		recordRunStart({ id: "bg_x", prompt: "crea el informe", model: "gemini-4-neon" }, ledger);
+		markInterruptedRuns(ledger);
+		const [record] = listRunRecords(ledger);
+		expect(record?.prompt).toBe("crea el informe");
+		expect(record?.model).toBe("gemini-4-neon");
+	});
+
+	it("tolerates a malformed ledger", async () => {
+		await writeFile(ledger, "not json");
+		expect(listRunRecords(ledger)).toEqual([]);
+		recordRunStart({ id: "bg_ok", prompt: "p" }, ledger);
+		expect(listRunRecords(ledger).map((record) => record.id)).toEqual(["bg_ok"]);
 	});
 });

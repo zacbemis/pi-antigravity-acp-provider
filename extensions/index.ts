@@ -6,6 +6,7 @@ import type {
 import { Type } from "typebox";
 
 import { registerAskTool } from "../src/tasks/ask.js";
+import { markInterruptedRuns } from "../src/tasks/ledger.js";
 import {
 	openArtifact,
 	renderArtifacts,
@@ -429,6 +430,22 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		// A previous process may have died with background runs in flight.
+		try {
+			const lost = markInterruptedRuns();
+			if (lost.length > 0) {
+				ctx.ui.notify(
+					[
+						`${lost.length} background Antigravity run(s) were interrupted by a restart; their answers were not delivered.`,
+						...lost.slice(0, 3).map((run) => `• ${run.id}: ${run.prompt.slice(0, 80)}`),
+						"Re-run them with ask_antigravity if you still need the result.",
+					].join("\n"),
+					"warning",
+				);
+			}
+		} catch {
+			// Recovery is advisory and must never block the session.
+		}
 		syncHelperTools(ctx.model?.provider);
 		modelRegistry = ctx.modelRegistry;
 		runtime.setSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);

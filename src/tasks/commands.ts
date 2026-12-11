@@ -1,5 +1,6 @@
 import { listArtifacts, listTaskLogs, openPath, tailTaskLog } from "./paths.js";
 import { backgroundRuns, MAX_CONCURRENT } from "./registry.js";
+import { listRunRecords } from "./ledger.js";
 
 function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
@@ -18,15 +19,25 @@ function formatAge(modifiedMs: number): string {
 
 /** In-flight background runs. */
 export function renderRuns(): string {
+	const interrupted = listRunRecords().filter((record) => record.status === "interrupted");
+	const tail = interrupted.length
+		? [
+				"",
+				`Interrupted by a restart (${interrupted.length}):`,
+				...interrupted.slice(0, 5).map((record) => `• ${record.id}: ${record.prompt.slice(0, 70)}`),
+			]
+		: [];
 	const runs = backgroundRuns.list().filter((run) => !run.settled);
-	if (runs.length === 0) return `No background runs. Capacity ${MAX_CONCURRENT}.`;
+	if (runs.length === 0) {
+		return [`No background runs. Capacity ${MAX_CONCURRENT}.`, ...tail].join("\n");
+	}
 	const lines = runs.map((run) => {
 		const seconds = Math.max(0, Math.round((Date.now() - run.startedMs) / 1000));
 		const model = run.model ? ` model=${run.model}` : "";
 		const prompt = run.prompt.length > 60 ? `${run.prompt.slice(0, 60)}…` : run.prompt;
 		return `• ${run.id} (${seconds}s)${model} — ${prompt}`;
 	});
-	return [`Background runs (${runs.length}/${MAX_CONCURRENT}):`, ...lines].join("\n");
+	return [`Background runs (${runs.length}/${MAX_CONCURRENT}):`, ...lines, ...tail].join("\n");
 }
 
 /** Stops one background run, or all of them when no id is given. */

@@ -7,6 +7,7 @@ import { Type } from "typebox";
 
 import { loadConfig } from "../config.js";
 import { deliverBackgroundResult } from "./deliver.js";
+import { forgetRun, recordRunStart } from "./ledger.js";
 import { backgroundRuns, MAX_CONCURRENT, type RunHandle } from "./registry.js";
 
 export const ASK_TOOL_NAME = "ask_antigravity";
@@ -327,9 +328,16 @@ export function registerAskTool(pi: ExtensionAPI): void {
 				return { content: [{ type: "text" as const, text: reason }], details: askDetails(null, "refused"), isError: true };
 			}
 
+			recordRunStart({
+				id: started.run.id,
+				prompt: params.prompt,
+				model: params.model?.trim() || undefined,
+			});
+
 			void run.done.then((outcome) => {
 				cleanupContextFile(contextPath);
 				if (!backgroundRuns.settle(started.run.id)) return;
+				forgetRun(started.run.id);
 				deliverBackgroundResult(pi, {
 					runId: started.run.id,
 					prompt: params.prompt,
