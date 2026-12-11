@@ -75,12 +75,30 @@ export class PiMcpBridge {
 	readonly fingerprint: string;
 	readonly omissions: ToolOmission[] = [];
 	private readonly token = crypto.randomUUID().replaceAll("-", "");
+	private readonly expectedBearer: Buffer;
 	private readonly tools: BridgeTool[];
+	private readonly toolsByName: Map<string, BridgeTool>;
+	private readonly listedToolsResponse: {
+		tools: Array<{
+			name: string;
+			description: string;
+			inputSchema: { type: "object"; properties?: Record<string, object> };
+		}>;
+	};
 	private server: ReturnType<typeof createServer> | undefined;
 	private url: string | undefined;
 
 	constructor(private readonly options: PiMcpBridgeOptions) {
+		this.expectedBearer = Buffer.from(`Bearer ${this.token}`);
 		this.tools = projectTools(options.tools, this.omissions);
+		this.toolsByName = new Map(this.tools.map((tool) => [tool.mcpName, tool]));
+		this.listedToolsResponse = {
+			tools: this.tools.map((tool) => ({
+				name: tool.mcpName,
+				description: tool.description,
+				inputSchema: tool.inputSchema as { type: "object"; properties?: Record<string, object> },
+			})),
+		};
 		this.fingerprint = projectionFingerprint(this.tools, this.omissions);
 	}
 
@@ -161,7 +179,7 @@ export class PiMcpBridge {
 			response.writeHead(405).end();
 			return;
 		}
-		if (!validBearerToken(request.headers.authorization, this.token)) {
+		if (!validBearerToken(request.headers.authorization, this.expectedBearer)) {
 			response.writeHead(401).end();
 			return;
 		}
@@ -170,15 +188,9 @@ export class PiMcpBridge {
 			{ name: "pi-antigravity-acp-tools", version: PACKAGE_VERSION },
 			{ capabilities: { tools: {} } },
 		);
-		protocol.setRequestHandler(ListToolsRequestSchema, () => ({
-			tools: this.tools.map((tool) => ({
-				name: tool.mcpName,
-				description: tool.description,
-				inputSchema: tool.inputSchema as { type: "object"; properties?: Record<string, object> },
-			})),
-		}));
+		protocol.setRequestHandler(ListToolsRequestSchema, () => this.listedToolsResponse);
 		protocol.setRequestHandler(CallToolRequestSchema, async (call, extra) => {
-			const tool = this.tools.find((candidate) => candidate.mcpName === call.params.name);
+			const tool = this.toolsByName.get(call.params.name);
 			if (!tool) return toolError("Unknown or inactive Pi tool");
 			const args = call.params.arguments ?? {};
 			try {
@@ -302,12 +314,12 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
 		if (size > BODY_LIMIT) throw new AntigravityAcpError("invalid_input", "MCP request body is too large");
 		chunks.push(bytes);
 	}
-	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	const text = chunks.length === 1 ? chunks[0]!.toString("utf8") : Buffer.concat(chunks).toString("utf8");
+	return JSON.parse(text);
 }
 
-function validBearerToken(header: string | undefined, token: string): boolean {
+function validBearerToken(header: string | undefined, expected: Buffer): boolean {
 	const actual = Buffer.from(header ?? "");
-	const expected = Buffer.from(`Bearer ${token}`);
 	return actual.byteLength === expected.byteLength && timingSafeEqual(actual, expected);
 }
 
