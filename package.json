@@ -66,7 +66,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.15.0",
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "proper-lockfile": "4.1.2",
     "unzipper": "0.12.5",
     "zod": "4.6.7"
@@ -78,8 +78,8 @@
     "@types/proper-lockfile": "4.1.4",
     "@types/unzipper": "0.10.11",
     "esbuild": "0.28.2",
-    "typebox": "1.4.9",
-    "typescript": "7.0.2",
+    "typebox": "1.4.10",
+    "typescript": "7.1.2",
     "vitest": "5.1.2"
   },
   "overrides": {
