@@ -534,6 +534,45 @@ describe("instruction updates during continuations", () => {
 	});
 });
 
+describe("mid-turn prefix rewrite during continuations", () => {
+	it.each([false, true])("rebuilds after mid-turn compaction during a Pi tool continuation (restart=%s)", async (restart) => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const firstRuntime = setup(undefined, "yolo", store);
+		const options = { sessionId: "compact-tool", apiKey: "test-key" };
+		const older = user("older context", 0);
+		const olderReply = await drain(firstRuntime.runtime.stream(model, normalizeContext({ tools, messages: [older] }), options));
+		expect(olderReply.stopReason).toBe("stop");
+		expect(store.get("compact-tool")).toBeDefined();
+
+		const first = await drain(firstRuntime.runtime.stream(model, normalizeContext({ tools, messages: [older, olderReply, user("use bridge usage", 1)] }), options));
+		expect(first.usage.totalTokens).toBe(1000);
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing call");
+
+		const compacted = normalizeContext({ tools, messages: [
+			user("COMPACTION_SUMMARY", 0),
+			first,
+			{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "completed" }], isError: false, timestamp: 2 },
+		] });
+		const second = await drain(firstRuntime.runtime.stream(model, compacted, options));
+		expect(second.stopReason).toBe("stop");
+		expect(second.usage.totalTokens).toBe(0);
+		expect(second.usage.input).toBe(0);
+		expect(store.get("compact-tool")).toBeUndefined();
+
+		const next = restart ? setup(undefined, "yolo", store) : firstRuntime;
+		if (restart) await firstRuntime.runtime.close();
+		const third = await drain(next.runtime.stream(model, normalizeContext({ tools, messages: [...compacted.messages, second, user("next", 4)] }), options));
+		expect(third.stopReason).toBe("stop");
+		expect(third.usage.totalTokens).toBeGreaterThan(0);
+		const prompts = next.entries().filter((entry) => entry.method === "session/prompt");
+		expect(JSON.stringify(prompts.at(-1)?.prompt)).toContain("COMPACTION_SUMMARY");
+		if (restart) expect(next.entries().some((entry) => entry.method === "session/resume" || entry.method === "session/load")).toBe(false);
+		else expect(firstRuntime.connections).toHaveLength(2);
+	});
+});
+
 describe("steering during Pi tool continuations", () => {
 	it.each([
 		["use bridge", "after", undefined],

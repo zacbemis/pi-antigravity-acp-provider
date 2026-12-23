@@ -95,6 +95,7 @@ interface Binding {
 	pendingMode?: { mode: PermissionMode; modeId: string } | undefined;
 	instructionsFingerprint: string | undefined;
 	needsReconstruction: boolean;
+	staleContextUsage: boolean;
 	modelId: string;
 	messageCount: number;
 	historyFingerprint: string;
@@ -700,7 +701,7 @@ export class AntigravityRuntime {
 				} else {
 					binding.writer = writer;
 					this.touchBinding(binding);
-					this.noteContinuationInstructions(binding, context);
+					this.noteContinuationDrift(binding, context, parkedStart);
 					binding.pendingContextCount = context.messages.length;
 					binding.pendingContextFingerprint = messagesFingerprint(context.messages);
 					this.commitProgress(binding);
@@ -800,6 +801,7 @@ export class AntigravityRuntime {
 				}
 				binding.instructionsFingerprint = instructionFingerprint(context);
 				binding.needsReconstruction = false;
+				binding.staleContextUsage = false;
 				binding.pendingContextCount = context.messages.length;
 				binding.pendingContextFingerprint = messagesFingerprint(context.messages);
 				binding.contextUsed = undefined;
@@ -843,22 +845,25 @@ export class AntigravityRuntime {
 				}
 				const overflow = rejected ? contextOverflow(reply) : undefined;
 				if (overflow) throw new AntigravityAcpError("overflow", overflow);
-				if (binding.contextUsed !== undefined) {
-					// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
-					// only the latest context size is known, not its cache split; metrics above keep billed totals.
-					// Legacy agy can count cache reads twice in `used`; ACP 1.5.0 does not. Correct only
-					// a single inference whose reconciled prompt total proves that exact discrepancy.
-					// Never subtract aggregate cache reads from a multi-inference context update.
-					const contextUsed = binding.inferences === 1 && binding.contextUsed === usage.totalTokens + usage.cacheRead
-						? usage.totalTokens
-						: binding.contextUsed;
-					activeWriter.message.usage = {
-						...usage,
-						input: binding.inferences > 1 ? binding.contextUsed : usage.input,
-						cacheRead: binding.inferences > 1 ? 0 : usage.cacheRead,
-						totalTokens: contextUsed,
-					};
-				} else activeWriter.message.usage = usage;
+				// Keep empty usage when finishing a warm prompt after mid-turn compaction so Pi does not re-compact on stale pre-compaction context size.
+				if (!binding.staleContextUsage) {
+					if (binding.contextUsed !== undefined) {
+						// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
+						// only the latest context size is known, not its cache split; metrics above keep billed totals.
+						// Legacy agy can count cache reads twice in `used`; ACP 1.5.0 does not. Correct only
+						// a single inference whose reconciled prompt total proves that exact discrepancy.
+						// Never subtract aggregate cache reads from a multi-inference context update.
+						const contextUsed = binding.inferences === 1 && binding.contextUsed === usage.totalTokens + usage.cacheRead
+							? usage.totalTokens
+							: binding.contextUsed;
+						activeWriter.message.usage = {
+							...usage,
+							input: binding.inferences > 1 ? binding.contextUsed : usage.input,
+							cacheRead: binding.inferences > 1 ? 0 : usage.cacheRead,
+							totalTokens: contextUsed,
+						};
+					} else activeWriter.message.usage = usage;
+				}
 				activeWriter.message.rawStopReason = response.stopReason;
 				binding.messageCount = binding.pendingContextCount || parts.messageCount;
 				binding.historyFingerprint = binding.pendingContextFingerprint;
@@ -1130,6 +1135,7 @@ export class AntigravityRuntime {
 				modeId,
 				instructionsFingerprint: undefined,
 				needsReconstruction: false,
+				staleContextUsage: false,
 				modelId: acpModelId,
 				messageCount: restored && saved ? saved.messageCount : 0,
 				historyFingerprint: restored && saved ? saved.historyFingerprint : messagesFingerprint([]),
@@ -1310,7 +1316,7 @@ export class AntigravityRuntime {
 			} else if (activity.type === "usage") {
 				binding.contextUsed = activity.used;
 				binding.inferences += 1;
-				if (!binding.writer.finished) binding.writer.message.usage.totalTokens = activity.used;
+				if (!binding.writer.finished && !binding.staleContextUsage) binding.writer.message.usage.totalTokens = activity.used;
 			}
 		}
 	}
@@ -1406,11 +1412,17 @@ export class AntigravityRuntime {
 			? expected.mode : undefined;
 	}
 
-	private noteContinuationInstructions(binding: Binding, context: Context): void {
-		if (binding.instructionsFingerprint !== instructionFingerprint(context)) {
-			// ACP has no system-update RPC. Finish this immutable prompt, then rebuild;
-			// do not persist a fingerprint claiming the new instructions reached ACP.
+	private noteContinuationDrift(
+		binding: Binding,
+		context: Context,
+		parkedStart: ReturnType<typeof parkedContextStart>,
+	): void {
+		const prefixDrifted = parkedStart?.matchesPrefix === false;
+		if (binding.instructionsFingerprint !== instructionFingerprint(context) || prefixDrifted) {
+			// ACP cannot update instructions or rewrite prior turns mid-prompt. Finish this
+			// immutable prompt, then rebuild without persisting a stale session fingerprint.
 			binding.needsReconstruction = true;
+			if (prefixDrifted) binding.staleContextUsage = true;
 			if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
 		}
 	}
