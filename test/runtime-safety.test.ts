@@ -44,7 +44,7 @@ function setup(
 	}, mode, store, runtimeOptions);
 	runtimes.push(runtime);
 	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
-		method: string; prompt?: unknown; mode?: string; sessionId?: string; pid?: number;
+		method: string; prompt?: unknown; mode?: string; sessionId?: string; pid?: number; configId?: string; value?: string; effort?: string;
 	});
 	return { root, runtime, connections, entries };
 }
@@ -1565,5 +1565,123 @@ describe("closed connection eviction and retry recovery", () => {
 				text: "Continue the current Pi user request already given in this session. Incorporate the latest tool results without repeating completed tool actions.",
 			},
 		]);
+	});
+});
+
+describe("mid-turn model and effort updates during continuations", () => {
+	const effortModel: Model<"antigravity-acp"> = {
+		...model,
+		reasoning: true,
+		thinkingLevelMap: {
+			off: null,
+			minimal: null,
+			low: "gemini-test-low",
+			medium: "gemini-test-medium",
+			high: "gemini-test-high",
+			xhigh: null,
+			max: null,
+		},
+	};
+
+	it("applies a reasoning-level change before resuming a parked Pi tool continuation", async () => {
+		const { runtime, connections, entries } = setup("effort-selector", "yolo");
+		const baseOptions = { sessionId: "effort-parked", apiKey: "test-key" };
+		const first = await drain(runtime.stream(effortModel, normalizeContext({ tools, messages: [user("use bridge", 1)] }), { ...baseOptions, reasoning: "high" }));
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing call");
+
+		const continuationMessages: Context["messages"] = [
+			user("use bridge", 1),
+			first,
+			{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 },
+		];
+		const second = await drain(runtime.stream(effortModel, normalizeContext({ tools, messages: continuationMessages }), { ...baseOptions, reasoning: "low" }));
+		expect(second.stopReason).toBe("stop");
+		expect(connections).toHaveLength(1);
+
+		const log = entries();
+		expect(log.filter((entry) => entry.method === "session/prompt")).toHaveLength(1);
+		const lowSetIndex = log.findIndex((entry) => entry.method === "session/set_config_option" && entry.configId === "thinking-level-selector" && entry.value === "low");
+		const continueIndex = log.findIndex((entry) => entry.method === "bridge/continue");
+		expect(lowSetIndex).toBeGreaterThan(-1);
+		expect(lowSetIndex).toBeLessThan(continueIndex);
+		expect(log[continueIndex]?.effort).toBe("low");
+
+		const third = await drain(runtime.stream(effortModel, normalizeContext({ tools, messages: [...continuationMessages, second, user("next", 3)] }), { ...baseOptions, reasoning: "low" }));
+		expect(third.stopReason).toBe("stop");
+		expect(entries().filter((entry) => entry.method === "session/set_config_option" && entry.value === "low")).toHaveLength(1);
+	});
+
+	it("invalidates the parked binding if setModel fails during a continuation", async () => {
+		const { runtime, connections, entries } = setup("effort-selector-reject-low", "yolo");
+		const baseOptions = { sessionId: "effort-parked-fail", apiKey: "test-key" };
+		const first = await drain(runtime.stream(effortModel, normalizeContext({ tools, messages: [user("use bridge", 1)] }), { ...baseOptions, reasoning: "high" }));
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing call");
+
+		const continuationMessages: Context["messages"] = [
+			user("use bridge", 1),
+			first,
+			{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 },
+		];
+		const failed = await drain(runtime.stream(effortModel, normalizeContext({ tools, messages: continuationMessages }), { ...baseOptions, reasoning: "low" }));
+		expect(failed.stopReason).toBe("error");
+		expect(failed.errorMessage).toContain("Effort rejected");
+		expect(entries().map((entry) => entry.method)).not.toContain("bridge/continue");
+		expect(connections).toHaveLength(1);
+
+		const recovered = await drain(runtime.stream(effortModel, normalizeContext({ tools, messages: [user("recover", 3)] }), { ...baseOptions, reasoning: "high" }));
+		expect(recovered.stopReason).toBe("stop");
+		expect(connections).toHaveLength(2);
+	});
+
+	it("aborts cleanly when options.signal aborts during a parked setModel", async () => {
+		const { runtime, connections, entries } = setup("effort-selector-slow-low", "yolo");
+		const baseOptions = { sessionId: "effort-parked-abort", apiKey: "test-key" };
+		const first = await drain(runtime.stream(effortModel, normalizeContext({ tools, messages: [user("use bridge", 1)] }), { ...baseOptions, reasoning: "high" }));
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing call");
+
+		const continuationMessages: Context["messages"] = [
+			user("use bridge", 1),
+			first,
+			{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 },
+		];
+		const controller = new AbortController();
+		const continuation = drain(runtime.stream(effortModel, normalizeContext({ tools, messages: continuationMessages }), { ...baseOptions, reasoning: "low", signal: controller.signal }));
+		await vi.waitFor(() => expect(entries().some((entry) => entry.method === "session/set_config_option" && entry.configId === "thinking-level-selector" && entry.value === "low")).toBe(true));
+		controller.abort();
+
+		const aborted = await continuation;
+		expect(aborted.stopReason).toBe("aborted");
+		expect(entries().map((entry) => entry.method)).not.toContain("bridge/continue");
+		expect(connections).toHaveLength(1);
+
+		const recovered = await drain(runtime.stream(effortModel, normalizeContext({ tools, messages: [user("recover", 3)] }), { ...baseOptions, reasoning: "high" }));
+		expect(recovered.stopReason).toBe("stop");
+		expect(connections).toHaveLength(2);
+	});
+
+	it("invalidates and fails cleanly if the parked prompt ends while setModel is in flight", async () => {
+		const { runtime, connections, entries } = setup("effort-selector-end-prompt-on-low", "yolo");
+		const baseOptions = { sessionId: "effort-parked-ended", apiKey: "test-key" };
+		const first = await drain(runtime.stream(effortModel, normalizeContext({ tools, messages: [user("use bridge", 1)] }), { ...baseOptions, reasoning: "high" }));
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing call");
+
+		const continuationMessages: Context["messages"] = [
+			user("use bridge", 1),
+			first,
+			{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 },
+		];
+		const failed = await drain(runtime.stream(effortModel, normalizeContext({ tools, messages: continuationMessages }), { ...baseOptions, reasoning: "low" }));
+		expect(failed.stopReason).toBe("error");
+		expect(failed.errorMessage).toContain("ended before resuming");
+		expect(entries().map((entry) => entry.method)).not.toContain("bridge/continue");
+		expect(connections).toHaveLength(1);
+
+		const recovered = await drain(runtime.stream(effortModel, normalizeContext({ tools, messages: [user("recover", 3)] }), { ...baseOptions, reasoning: "high" }));
+		expect(recovered.stopReason).toBe("stop");
+		expect(connections).toHaveLength(2);
 	});
 });
