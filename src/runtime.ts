@@ -59,6 +59,7 @@ import {
 import { resolveUtilityCwd, type PermissionMode, type ToolActivityMode } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
 import { type PromptParts, buildPromptParts, currentSystemInstructions } from "./stream/context.js";
+import { removeContextSpillFile, resolveContextSpillPath, writeContextSpillFile } from "./stream/context-spill.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { usageFromPrompt } from "./stream/usage.js";
 import { RuntimeMetrics } from "./status.js";
@@ -85,6 +86,7 @@ interface PendingPiTool {
 
 interface Binding {
 	key: string;
+	readonly instanceId: string;
 	credentialId: string;
 	cwd: string;
 	connection: AntigravityAcpConnection;
@@ -117,6 +119,7 @@ interface Binding {
 	steering?: Promise<"warm" | "rebuild" | "interrupted"> | undefined;
 	abortRequested: boolean;
 	piSessionId: string | undefined;
+	spillKey: string | undefined;
 	restored: boolean;
 	lastUsedAt: number;
 	lastUsedSeq: number;
@@ -610,6 +613,7 @@ export class AntigravityRuntime {
 		for (const binding of this.resolvedBindings) {
 			cancelPermission(binding);
 			cancelPiTools(binding, "Provider shut down before Pi returned the tool result");
+			this.cleanupSpillFile(binding);
 		}
 		this.resolvedBindings.clear();
 		this.syncIdleCleanupTimer(true);
@@ -618,6 +622,7 @@ export class AntigravityRuntime {
 		await Promise.allSettled(
 			pending.map(async (binding) => {
 				const value = await binding;
+				this.cleanupSpillFile(value);
 				await Promise.allSettled([
 					value.connection.close(),
 					value.bridge?.close() ?? Promise.resolve(),
@@ -785,8 +790,24 @@ export class AntigravityRuntime {
 					unseenStart += 1;
 				}
 				const toolReference = fresh ? binding.bridge?.toolParameterSummary() : undefined;
+				const spillKey = `${binding.piSessionId ?? key}:${binding.instanceId}`;
 				const parts = adaptPromptToCapabilities(
-					buildPromptParts(context, fresh, unseenStart, replayFrom, toolReference),
+					buildPromptParts(context, fresh, unseenStart, replayFrom, toolReference, {
+						spilloverPath: resolveContextSpillPath(spillKey),
+						writeSpillover: (content) => {
+							try {
+								const written = writeContextSpillFile(spillKey, content);
+								if (written) binding.spillKey = spillKey;
+								return written;
+							} catch {
+								return undefined;
+							}
+						},
+						removeSpillover: () => {
+							binding.spillKey = undefined;
+							removeContextSpillFile(spillKey);
+						},
+					}),
 					binding.initialize,
 				);
 				await this.modeChanges;
@@ -1126,6 +1147,7 @@ export class AntigravityRuntime {
 			if (mode !== this.permissionMode) throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
 			const createdBinding: Binding = {
 				key,
+				instanceId: crypto.randomUUID(),
 				credentialId,
 				cwd,
 				connection,
@@ -1155,6 +1177,7 @@ export class AntigravityRuntime {
 				turnCompletion: undefined,
 				abortRequested: false,
 				piSessionId,
+				spillKey: undefined,
 				restored,
 				lastUsedAt: Date.now(),
 				lastUsedSeq: ++this.usageSeq,
@@ -1167,6 +1190,7 @@ export class AntigravityRuntime {
 			void connection.process.exited.then(() => {
 				cancelPermission(createdBinding);
 				cancelPiTools(createdBinding, "Antigravity process exited before Pi returned the tool result");
+				this.cleanupSpillFile(createdBinding);
 				this.resolvedBindings.delete(createdBinding);
 				this.syncIdleCleanupTimer();
 				void bridge?.close().catch(() => undefined);
@@ -1331,6 +1355,7 @@ export class AntigravityRuntime {
 		}
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
+		this.cleanupSpillFile(binding);
 		// The process exit handler may already have evicted the binding, so match the record by its ACP session,
 		// which also spares a newer binding's record.
 		if (removeSaved && binding.piSessionId) {
@@ -1341,6 +1366,12 @@ export class AntigravityRuntime {
 			}
 		}
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
+	}
+
+	private cleanupSpillFile(binding: Binding): void {
+		const spillKey = binding.spillKey;
+		binding.spillKey = undefined;
+		if (spillKey !== undefined) removeContextSpillFile(spillKey);
 	}
 
 	private touchBinding(binding: Binding): void {

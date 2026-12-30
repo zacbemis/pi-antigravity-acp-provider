@@ -1081,6 +1081,173 @@ describe("context handoff transport", () => {
 	});
 });
 
+describe("conversation-first context spillover", () => {
+	afterEach(() => { vi.unstubAllEnvs(); });
+
+	function isolatedSpillEnvironment() {
+		const homeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "acp-spill-home-"));
+		roots.push(homeRoot);
+		const home = path.join(homeRoot, "home");
+		const agentDir = path.join(home, ".pi", "agent");
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+		return {
+			agentDir,
+			spillDir: path.join(agentDir, "antigravity-acp-provider", "context-spill"),
+		};
+	}
+
+	function overflowingSpillContext(): Context {
+		return normalizeContext({ messages: [
+			{ role: "user", content: "SPILL_GOAL_TURN", timestamp: 1 },
+			{ role: "assistant", content: [
+				{ type: "text", text: "SPILL_ASSISTANT_TEXT" },
+				{ type: "toolCall", id: "spill-call", name: "read", arguments: { path: "x".repeat(1_000) } },
+			], api: model.api, provider: "other-provider", model: "other",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "toolUse", timestamp: 2 },
+			{ role: "toolResult", toolCallId: "spill-call", toolName: "read",
+				content: [{ type: "text", text: `SPILL_RESULT_HEAD${"R".repeat(200_000)}SPILL_RESULT_END` }], isError: false, timestamp: 3 },
+			{ role: "assistant", content: [{ type: "text", text: "SPILL_WRAP_UP" }], api: model.api, provider: "other-provider", model: "other",
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 4 },
+			{ role: "user", content: "SPILL_CURRENT_REQUEST", timestamp: 5 },
+		] });
+	}
+
+	it("writes a private indexed spillover for fresh overflowing history, preserves warm fingerprints, and removes it on closeSession", async () => {
+		const { spillDir } = isolatedSpillEnvironment();
+		const { runtime, entries } = setup();
+		const context = overflowingSpillContext();
+		const first = await drain(runtime.stream(model, context, { sessionId: "spill-session", apiKey: "test-key" }));
+		expect(first.stopReason).toBe("stop");
+
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(1);
+		const prompt = prompts[0]!.prompt as Array<{ type: string; text?: string; resource?: { text?: string } }>;
+		const reconstruction = prompt[0]!.resource!.text!;
+		const match = /is saved at: (.*?)\. Use read\/pi_read/u.exec(reconstruction);
+		expect(match?.[1]).toBeTruthy();
+		const spillPath = match![1]!;
+		const expectedName = path.basename(spillPath);
+		expect(expectedName).toMatch(/^[0-9a-f]{32}\.md$/u);
+		expect(fs.readdirSync(spillDir)).toEqual([expectedName]);
+		expect(fs.statSync(spillPath).mode & 0o777).toBe(0o600);
+		expect(reconstruction).toContain("SPILL_GOAL_TURN");
+		expect(reconstruction).toContain("SPILL_ASSISTANT_TEXT");
+		expect(reconstruction).toContain("SPILL_WRAP_UP");
+		expect(reconstruction).toContain("SPILL_RESULT_END");
+		expect(reconstruction).not.toContain("R".repeat(1_000));
+		expect(reconstruction).toContain(`is saved at: ${spillPath}.`);
+		expect(prompt.reduce((sum, block) => sum + Buffer.byteLength(block.resource?.text ?? block.text ?? ""), 0)).toBeLessThanOrEqual(180_000);
+		const doc = fs.readFileSync(spillPath, "utf8");
+		expect(doc).toContain("# Index");
+		expect(doc).toContain("SPILL_RESULT_HEAD");
+		expect(doc).toContain("R".repeat(200_000));
+		expect(doc).toContain("x".repeat(1_000));
+		// The original context is never mutated by spillover budgeting.
+		expect(context.messages[2]).toMatchObject({ role: "toolResult",
+			content: [{ type: "text", text: `SPILL_RESULT_HEAD${"R".repeat(200_000)}SPILL_RESULT_END` }] });
+
+		const second = await drain(runtime.stream(model, { messages: [...context.messages, first] }, { sessionId: "spill-session", apiKey: "test-key" }));
+		expect(second.stopReason).toBe("stop");
+		expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(1);
+		const warmPrompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(warmPrompts).toHaveLength(2);
+		expect(JSON.stringify(warmPrompts[1]!.prompt)).not.toContain("SPILL_GOAL_TURN");
+		expect(fs.readdirSync(spillDir)).toEqual([expectedName]);
+
+		await runtime.closeSession("spill-session");
+		expect(fs.existsSync(spillPath)).toBe(false);
+		expect(fs.readdirSync(spillDir)).toEqual([]);
+	});
+
+	it("removes spillover files for ephemeral bindings when their turn finishes", async () => {
+		const { spillDir } = isolatedSpillEnvironment();
+		const { runtime, entries } = setup();
+		const message = await drain(runtime.stream(model, overflowingSpillContext(), { apiKey: "test-key" }));
+		expect(message.stopReason).toBe("stop");
+		const prompt = entries().find((entry) => entry.method === "session/prompt")!.prompt as Array<{ type: string; resource?: { text?: string } }>;
+		const reconstruction = prompt[0]!.resource!.text!;
+		expect(reconstruction).toContain("context-spill");
+		await vi.waitFor(() => expect(fs.existsSync(spillDir) ? fs.readdirSync(spillDir) : []).toEqual([]));
+		await runtime.close();
+		expect(fs.existsSync(spillDir) ? fs.readdirSync(spillDir) : []).toEqual([]);
+	});
+
+	it("does not create spillover files without overflow or while closing bindings", async () => {
+		const { spillDir } = isolatedSpillEnvironment();
+		const { runtime } = setup();
+		const message = await turn(runtime, [user("SPILL_SMALL_TURN")], "spill-small");
+		expect(message.stopReason).toBe("stop");
+		expect(fs.existsSync(spillDir)).toBe(false);
+		await runtime.close();
+		expect(fs.existsSync(spillDir)).toBe(false);
+	});
+
+	it("scopes spillover files per binding instance even when pi and ACP session IDs are reused", async () => {
+		const { spillDir } = isolatedSpillEnvironment();
+		const oldFixture = setup();
+		const replacementFixture = setup();
+		const oldResponse = await drain(oldFixture.runtime.stream(model, overflowingSpillContext(), { sessionId: "shared-spill", apiKey: "test-key" }));
+		const replacementResponse = await drain(replacementFixture.runtime.stream(model, overflowingSpillContext(), { sessionId: "shared-spill", apiKey: "test-key" }));
+		expect(oldResponse.stopReason).toBe("stop");
+		expect(replacementResponse.stopReason).toBe("stop");
+		const oldPromptEntry = oldFixture.entries().find((entry) => entry.method === "session/prompt")!;
+		const replacementPromptEntry = replacementFixture.entries().find((entry) => entry.method === "session/prompt")!;
+		expect(oldPromptEntry.sessionId).toBeTruthy();
+		expect(replacementPromptEntry.sessionId).toBe(oldPromptEntry.sessionId);
+		const oldPrompt = oldPromptEntry.prompt as Array<{ resource?: { text?: string } }>;
+		const replacementPrompt = replacementPromptEntry.prompt as Array<{ resource?: { text?: string } }>;
+		const oldPath = /is saved at: (.*?)\. Use read\/pi_read/u.exec(oldPrompt[0]!.resource!.text!)?.[1];
+		const replacementPath = /is saved at: (.*?)\. Use read\/pi_read/u.exec(replacementPrompt[0]!.resource!.text!)?.[1];
+		expect(oldPath).toBeTruthy();
+		expect(replacementPath).toBeTruthy();
+		expect(oldPath).not.toBe(replacementPath);
+		expect(fs.existsSync(oldPath!)).toBe(true);
+		expect(fs.existsSync(replacementPath!)).toBe(true);
+		expect(fs.readdirSync(spillDir).sort()).toEqual([path.basename(oldPath!), path.basename(replacementPath!)].sort());
+
+		await oldFixture.runtime.closeSession("shared-spill");
+		expect(fs.existsSync(oldPath!)).toBe(false);
+		expect(fs.existsSync(replacementPath!)).toBe(true);
+		expect(fs.readdirSync(spillDir)).toEqual([path.basename(replacementPath!)]);
+
+		await replacementFixture.runtime.closeSession("shared-spill");
+		expect(fs.existsSync(replacementPath!)).toBe(false);
+		expect(fs.readdirSync(spillDir)).toEqual([]);
+	});
+
+	it("removes spillover files for ephemeral bindings that experienced steering", async () => {
+		const { spillDir } = isolatedSpillEnvironment();
+		const { runtime, entries } = setup();
+		const context = overflowingSpillContext();
+		const request = user("use bridge", 6);
+		const first = await drain(runtime.stream(model, { tools, messages: [...context.messages, request] }, { apiKey: "test-key" }));
+		expect(first.stopReason).toBe("toolUse");
+		expect((await runtime.snapshot()).bindings).toBe(1);
+		const firstPrompt = entries().find((entry) => entry.method === "session/prompt")!.prompt as Array<{ resource?: { text?: string } }>;
+		const spillPath = /is saved at: (.*?)\. Use read\/pi_read/u.exec(firstPrompt[0]!.resource!.text!)?.[1];
+		expect(spillPath).toBeTruthy();
+		expect(fs.existsSync(spillPath!)).toBe(true);
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing tool call");
+		const toolResult: Context["messages"][number] = {
+			role: "toolResult", toolCallId: call.id, toolName: call.name,
+			content: [{ type: "text", text: "Pi result" }], isError: false, timestamp: 7,
+		};
+		const response = await drain(runtime.stream(model, { tools, messages: [
+			...context.messages, request, first, toolResult, user("Summarize instead.", 8),
+		] }, { apiKey: "test-key" }));
+		expect(response.stopReason).toBe("stop");
+		expect(entries().some((entry) => entry.method === "session/cancel")).toBe(true);
+		await vi.waitFor(async () => {
+			expect((await runtime.snapshot()).bindings).toBe(0);
+			expect(fs.existsSync(spillDir) ? fs.readdirSync(spillDir) : []).toEqual([]);
+		});
+	});
+});
+
 describe("tool projection diagnostics", () => {
 	it("reports tools omitted during projection", async () => {
 		const { runtime } = setup();
