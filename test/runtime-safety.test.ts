@@ -1,9 +1,12 @@
-import { isContextOverflow, isRetryableAssistantError, normalizeContext, type Context, type Model } from "@earendil-works/pi-ai";
+import { isContextOverflow, isRetryableAssistantError, normalizeContext, type Context, type Model, type Tool } from "@earendil-works/pi-ai";
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +18,7 @@ import { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND } from
 import type { PermissionMode } from "../src/config.js";
 import type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 import type { PiEventWriter } from "../src/stream/pi-events.js";
-import { piToolFingerprint, PiMcpBridge } from "../src/mcp/bridge.js";
+import { EAGER_BRIDGE_BUDGET_BYTES, piToolFingerprint, PiMcpBridge } from "../src/mcp/bridge.js";
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
 const model: Model<"antigravity-acp"> = { id: "gemini-test", name: "Test", api: "antigravity-acp", provider: "antigravity-acp", baseUrl: "", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000000, maxTokens: 8192 };
@@ -32,7 +35,7 @@ function setup(
 	scenario?: string,
 	mode: PermissionMode = "yolo",
 	store?: AcpSessionStore,
-	runtimeOptions?: { maxBindings?: number; idleMs?: number; modeIds?: string[]; restoredModeIds?: string[]; emitModeUpdates?: boolean },
+	runtimeOptions?: { maxBindings?: number; idleMs?: number; modeIds?: string[]; restoredModeIds?: string[]; emitModeUpdates?: boolean; agentVersion?: string },
 ) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-runtime-safety-")); roots.push(root);
 	const log = path.join(root, "calls.jsonl"); fs.writeFileSync(log, "");
@@ -40,11 +43,21 @@ function setup(
 	const runtime = new AntigravityRuntime((options) => {
 		const connection = new AntigravityAcpConnection({ ...options, command: process.execPath,
 			args: [fakeAgent, ...(scenario ? [scenario] : [])], env: { ...options.env, FAKE_AGENT_LOG_FILE: log, FAKE_AGENT_MODE_IDS: runtimeOptions?.modeIds?.join(","), FAKE_AGENT_RESTORED_MODE_IDS: runtimeOptions?.restoredModeIds?.join(","), ...(runtimeOptions?.emitModeUpdates ? { FAKE_AGENT_EMIT_MODE_UPDATES: "1" } : {}) } });
+		if (runtimeOptions?.agentVersion !== undefined) {
+			Object.defineProperty(connection, "initialized", {
+				configurable: true,
+				value: connection.initialized.then((info) => ({ ...info, agentInfo: { ...info.agentInfo, version: runtimeOptions.agentVersion } })),
+			});
+		}
 		connections.push(connection); return connection;
 	}, mode, store, runtimeOptions);
 	runtimes.push(runtime);
 	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
 		method: string; prompt?: unknown; mode?: string; sessionId?: string; pid?: number;
+		params?: {
+			_meta?: { antigravity?: { eagerMcpServers?: string[] } & Record<string, unknown> };
+			mcpServers?: Array<{ type: string; name: string; url: string; headers: Array<{ name: string; value: string }> }>;
+		};
 	});
 	return { root, runtime, connections, entries };
 }
@@ -1565,5 +1578,100 @@ describe("closed connection eviction and retry recovery", () => {
 				text: "Continue the current Pi user request already given in this session. Incorporate the latest tool results without repeating completed tool actions.",
 			},
 		]);
+	});
+});
+
+describe("eager MCP bridge metadata and teardown", () => {
+	const heavyTools: Tool[] = [
+		{ name: "read", description: "Read a file", parameters: Type.Object({ path: Type.String() }) },
+		...Array.from({ length: 30 }, (_, index) => ({
+			name: `mcp__example__heavy_${index}`,
+			description: `Heavy tool ${index} ${"d".repeat(2_500)}`,
+			parameters: Type.Object({ value: Type.Optional(Type.String()) }),
+		})),
+	];
+
+	async function expectClosed(url: string) {
+		const parsed = new URL(url);
+		await new Promise<void>((resolve, reject) => {
+			const socket = net.createConnection({ host: parsed.hostname, port: Number(parsed.port) });
+			socket.once("connect", () => {
+				socket.destroy();
+				reject(new Error(`listener still open on ${parsed.port}`));
+			});
+			socket.once("error", () => {
+				socket.destroy();
+				resolve();
+			});
+		});
+	}
+
+	async function catalog(server: { url: string; headers: Array<{ name: string; value: string }> }) {
+		const client = new Client({ name: "runtime-eager-catalog", version: "1" }, { capabilities: {} });
+		const headers = Object.fromEntries(server.headers.map(({ name, value }) => [name, value]));
+		const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } });
+		try {
+			await client.connect(transport as Parameters<typeof client.connect>[0]);
+			return await client.listTools();
+		} finally {
+			await client.close();
+		}
+	}
+
+	it("registers pi-bridge eagerly on supported versions and keeps instructions in the fresh prompt", async () => {
+		const { runtime, entries } = setup(undefined, "yolo", undefined, { agentVersion: "1.5.26" });
+		const message = await drain(runtime.stream(model, { tools, systemPrompt: "specific rules", messages: [user("hello")] }, { sessionId: "modern-eager" }));
+		expect(message.stopReason).toBe("stop");
+		const sessionNew = entries().find((entry) => entry.method === "session/new");
+		expect(sessionNew?.params?.mcpServers?.map((server) => server.name)).toEqual(["pi-bridge"]);
+		const antigravity = sessionNew?.params?._meta?.antigravity;
+		expect(antigravity?.eagerMcpServers).toEqual(["pi-bridge"]);
+		expect(antigravity).not.toHaveProperty("systemPrompt");
+		const prompt = entries().find((entry) => entry.method === "session/prompt")?.prompt as Array<{ type: string; resource?: { text?: string } }>;
+		const instructions = prompt.find((block) => block.type === "resource" && block.resource?.text?.startsWith("# Pi session instructions"));
+		expect(instructions?.resource?.text).toContain("specific rules");
+		expect(JSON.stringify(prompt)).not.toContain("Pi bridged MCP tool parameters");
+	});
+
+	it("restores lazy parameter summary and omits eagerMcpServers on older versions", async () => {
+		const { runtime, entries } = setup();
+		const message = await drain(runtime.stream(model, { tools, messages: [user("hello")] }, { sessionId: "legacy-eager" }));
+		expect(message.stopReason).toBe("stop");
+		const sessionNew = entries().find((entry) => entry.method === "session/new");
+		expect(sessionNew?.params?.mcpServers?.map((server) => server.name)).toEqual(["pi-bridge"]);
+		expect(sessionNew?.params?._meta?.antigravity).not.toHaveProperty("eagerMcpServers");
+		const prompt = entries().find((entry) => entry.method === "session/prompt")?.prompt;
+		expect(JSON.stringify(prompt)).toContain("Pi bridged MCP tool parameters");
+	});
+
+	it("registers pi-bridge eagerly and pi-ext lazily for over-budget tools, then closes both on shutdown", async () => {
+		const { runtime, entries } = setup(undefined, "yolo", undefined, { agentVersion: "1.5.26" });
+		runtime.setSessionBuiltinTools("modern-split", (name) => name === "read");
+		const message = await drain(runtime.stream(model, { tools: heavyTools, messages: [user("hello")] }, { sessionId: "modern-split" }));
+		expect(message.stopReason).toBe("stop");
+		const sessionNew = entries().find((entry) => entry.method === "session/new");
+		const servers = sessionNew?.params?.mcpServers ?? [];
+		expect(servers.map((server) => server.name)).toEqual(["pi-bridge", "pi-ext"]);
+		expect(sessionNew?.params?._meta?.antigravity?.eagerMcpServers).toEqual(["pi-bridge"]);
+		const bridgeServer = servers.find((server) => server.name === "pi-bridge")!;
+		const extraServer = servers.find((server) => server.name === "pi-ext")!;
+		const bridgeCatalog = await catalog(bridgeServer);
+		const extraCatalog = await catalog(extraServer);
+		const bridgeNames = bridgeCatalog.tools.map((tool) => tool.name);
+		const extraNames = extraCatalog.tools.map((tool) => tool.name);
+		expect(bridgeNames).toContain("pi_read");
+		expect(extraNames.length).toBeGreaterThan(0);
+		expect(new Set([...bridgeNames, ...extraNames]).size).toBe(heavyTools.length);
+		const eagerToolBytes = bridgeCatalog.tools.reduce(
+			(sum, tool) => sum + Buffer.byteLength(
+				JSON.stringify({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema }),
+				"utf8",
+			),
+			0,
+		);
+		expect(eagerToolBytes).toBeLessThanOrEqual(EAGER_BRIDGE_BUDGET_BYTES);
+		await runtime.close();
+		await expectClosed(bridgeServer.url);
+		await expectClosed(extraServer.url);
 	});
 });

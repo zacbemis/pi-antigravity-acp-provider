@@ -26,7 +26,7 @@ import {
 	removeConversation,
 	type AntigravityAuthHealth,
 } from "./acp/antigravity.js";
-import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
+import { sessionFeatures, AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
 import { providerAcpDirectory, providerAcpEnvironment } from "./acp/credential-storage.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { NATIVE_AUTH_GUIDANCE, nativeAgyPermissionPolicy, nativeAgySupportsMcpHttp, resolveNativeAgy } from "./acp/native-cli.js";
@@ -84,6 +84,7 @@ interface PendingPiTool {
 }
 
 interface Binding {
+	features: ReturnType<typeof sessionFeatures>;
 	key: string;
 	credentialId: string;
 	cwd: string;
@@ -784,7 +785,7 @@ export class AntigravityRuntime {
 				) {
 					unseenStart += 1;
 				}
-				const toolReference = fresh ? binding.bridge?.toolParameterSummary() : undefined;
+				const toolReference = fresh && !binding.features.eager ? binding.bridge?.toolParameterSummary() : undefined;
 				const parts = adaptPromptToCapabilities(
 					buildPromptParts(context, fresh, unseenStart, replayFrom, toolReference),
 					binding.initialize,
@@ -1073,16 +1074,15 @@ export class AntigravityRuntime {
 			const omittedTools = mcpHttp
 				? planToolProjection(tools)
 				: tools.filter((tool) => tool.name !== PERMISSION_TOOL_NAME && tool.name !== QUESTION_TOOL_NAME).map((tool) => ({ name: tool.name, reason: "Agent did not advertise MCP over HTTP" }));
-			let mcpServer;
+			let mcpServers: Awaited<ReturnType<PiMcpBridge["startAll"]>> = [];
 			if (tools.length > 0 && mcpHttp) {
 				bridge = new PiMcpBridge({
 					tools,
 					onCall: (invocation) => this.requestPiTool(binding, invocation),
 					isBuiltinTool: (name) => piSessionId !== undefined && this.sessionBuiltinTools.get(piSessionId)?.(name) === true,
 				});
-				mcpServer = await bridge.start();
+				mcpServers = await bridge.startAll();
 			}
-			const mcpServers = mcpServer ? [mcpServer] : [];
 			const saved = piSessionId && !this.discardedSessions.has(piSessionId) ? this.sessionStore?.get(piSessionId) : undefined;
 			let session: AcpNewSessionResponse | undefined;
 			let restored = false;
@@ -1125,6 +1125,7 @@ export class AntigravityRuntime {
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			if (mode !== this.permissionMode) throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
 			const createdBinding: Binding = {
+				features: sessionFeatures(initialize, mcpServers),
 				key,
 				credentialId,
 				cwd,

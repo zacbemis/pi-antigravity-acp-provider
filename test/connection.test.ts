@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
@@ -403,5 +405,69 @@ describe("AntigravityAcpConnection", () => {
 			await connection.close();
 		}
 		expect(connection.process.alive).toBe(false);
+	});
+});
+
+describe("eager MCP metadata", () => {
+	const bridgeServer: { type: "http"; name: string; url: string; headers: Array<{ name: string; value: string }> } =
+		{ type: "http", name: "pi-bridge", url: "http://127.0.0.1:1/mcp", headers: [] };
+	const extraServer: typeof bridgeServer =
+		{ type: "http", name: "pi-ext", url: "http://127.0.0.1:1/mcp-ext", headers: [] };
+
+	it.each([
+		["1.5.25", false], ["1.5.26-rc.1", false], ["1.5.26", true], ["1.5.26+build", true],
+		["1.5.27", true], ["1.6.4", true], ["2.0.0", true], ["1.6.4-01", false],
+		["1.6.4+..", false], ["invalid", false],
+	] as const)("gates eager tools by the parsed ACP version %s", async (version, eager) => {
+		const { sessionFeatures } = await import("../src/acp/connection.js");
+		const info = { protocolVersion: 1, agentInfo: { name: "agent", version } };
+		expect(sessionFeatures(info, [bridgeServer])).toEqual({ eager });
+		expect(sessionFeatures(info, [extraServer])).toEqual({ eager: false });
+	});
+
+	it("forwards eagerMcpServers for supported sessions and omits it for older versions", async () => {
+		const cases: Array<{
+			version: string | undefined;
+			servers: Array<typeof bridgeServer>;
+			eager: boolean;
+		}> = [
+			{ version: "1.0.0", servers: [bridgeServer, extraServer], eager: false },
+			{ version: undefined, servers: [bridgeServer], eager: false },
+			{ version: "1.5.26", servers: [bridgeServer, extraServer], eager: true },
+			{ version: "1.5.26", servers: [extraServer], eager: false },
+		];
+		for (const testCase of cases) {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-connection-meta-"));
+			const log = path.join(root, "calls.jsonl");
+			fs.writeFileSync(log, "");
+			const connection = new AntigravityAcpConnection({
+				cwd: process.cwd(),
+				command: process.execPath,
+				args: [fakeAgent],
+				env: { ...process.env, FAKE_AGENT_LOG_FILE: log },
+			});
+			const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
+				.map((line) => JSON.parse(line) as { method: string; params?: { _meta?: { antigravity?: Record<string, unknown> } } });
+			try {
+				const info = await connection.initialize();
+				const agentInfo = { ...info.agentInfo, version: testCase.version } as typeof info.agentInfo;
+				Object.defineProperty(connection, "initialized", {
+					configurable: true,
+					value: Promise.resolve({ ...info, agentInfo }),
+				});
+				await connection.newSession(process.cwd(), undefined, testCase.servers);
+				await connection.loadSession("saved", process.cwd(), testCase.servers);
+				await connection.resumeSession("saved", process.cwd(), testCase.servers);
+				for (const method of ["session/new", "session/load", "session/resume"]) {
+					const antigravity = entries().find((entry) => entry.method === method)?.params?._meta?.antigravity;
+					expect(antigravity).toBeDefined();
+					if (testCase.eager) expect(antigravity?.eagerMcpServers).toEqual(["pi-bridge"]);
+					else expect(antigravity).not.toHaveProperty("eagerMcpServers");
+				}
+			} finally {
+				await connection.close();
+				fs.rmSync(root, { recursive: true, force: true });
+			}
+		}
 	});
 });

@@ -7,7 +7,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Value } from "typebox/value";
 
@@ -27,6 +27,10 @@ const DEFAULT_TOOL_SUMMARY_MAX_BYTES = 8_192;
 export const BASH_TIMEOUT_CAP_SECONDS = 150;
 // Pi's built-in bash takes seconds and rejects a timeout whose milliseconds exceed setTimeout's limit.
 export const PI_BASH_MAX_TIMEOUT_SECONDS = 2_147_483_647 / 1000;
+/** Eager pi-bridge stays well below agy's ~64 KB eager MCP schema budget. */
+export const EAGER_BRIDGE_BUDGET_BYTES = 48 * 1024;
+/** agy rejects mcp_<server>_<tool> names longer than 64 chars; 14-char prefix leaves 50. */
+export const MAX_MCP_TOOL_NAME_LENGTH = 50;
 
 interface BridgeTool {
 	mcpName: string;
@@ -35,6 +39,14 @@ interface BridgeTool {
 	inputSchema: Record<string, unknown>;
 	originalSchema: Tool["parameters"];
 }
+
+type BridgeToolListing = {
+	tools: Array<{
+		name: string;
+		description: string;
+		inputSchema: { type: "object"; properties?: Record<string, object> };
+	}>;
+};
 
 export interface PiToolInvocation {
 	id: string;
@@ -77,28 +89,26 @@ export class PiMcpBridge {
 	private readonly token = crypto.randomUUID().replaceAll("-", "");
 	private readonly expectedBearer: Buffer;
 	private readonly tools: BridgeTool[];
-	private readonly toolsByName: Map<string, BridgeTool>;
-	private readonly listedToolsResponse: {
-		tools: Array<{
-			name: string;
-			description: string;
-			inputSchema: { type: "object"; properties?: Record<string, object> };
-		}>;
-	};
+	private readonly eagerTools: BridgeTool[];
+	private readonly extraTools: BridgeTool[];
+	private readonly eagerByName: Map<string, BridgeTool>;
+	private readonly extraByName: Map<string, BridgeTool>;
+	private readonly eagerListing: BridgeToolListing;
+	private readonly extraListing: BridgeToolListing;
 	private server: ReturnType<typeof createServer> | undefined;
 	private url: string | undefined;
+	private extraUrl: string | undefined;
 
 	constructor(private readonly options: PiMcpBridgeOptions) {
 		this.expectedBearer = Buffer.from(`Bearer ${this.token}`);
 		this.tools = projectTools(options.tools, this.omissions);
-		this.toolsByName = new Map(this.tools.map((tool) => [tool.mcpName, tool]));
-		this.listedToolsResponse = {
-			tools: this.tools.map((tool) => ({
-				name: tool.mcpName,
-				description: tool.description,
-				inputSchema: tool.inputSchema as { type: "object"; properties?: Record<string, object> },
-			})),
-		};
+		const { eager, extra } = partitionTools(this.tools, options.isBuiltinTool);
+		this.eagerTools = eager;
+		this.extraTools = extra;
+		this.eagerByName = new Map(this.eagerTools.map((tool) => [tool.mcpName, tool]));
+		this.extraByName = new Map(this.extraTools.map((tool) => [tool.mcpName, tool]));
+		this.eagerListing = listingFor(this.eagerTools);
+		this.extraListing = listingFor(this.extraTools);
 		this.fingerprint = projectionFingerprint(this.tools, this.omissions);
 	}
 
@@ -109,6 +119,7 @@ export class PiMcpBridge {
 	/** Compact parameter reference for lazy-loaded MCP tools so models do not guess schemas blind. */
 	toolParameterSummary(maxBytes = DEFAULT_TOOL_SUMMARY_MAX_BYTES): string {
 		if (this.tools.length === 0) return "";
+		if (this.extraTools.length > 0) return this.splitToolParameterSummary(maxBytes);
 		const header =
 			"# Pi bridged MCP tool parameters\n\nFor lazy-loaded tools on MCP server `pi-bridge`, pass these exact `Arguments` shapes to `call_mcp_tool`:";
 		const lines = [header];
@@ -133,30 +144,93 @@ export class PiMcpBridge {
 		return lines.join("\n");
 	}
 
+	private splitToolParameterSummary(maxBytes: number): string {
+		const groups = [
+			{ server: "pi-bridge", path: "mcp/pi-bridge/*.json", tools: this.eagerTools },
+			{ server: "pi-ext", path: "mcp/pi-ext/*.json", tools: this.extraTools },
+		].filter((group) => group.tools.length > 0);
+		const servers = groups.map((group) => `\`${group.server}\``).join(" and ");
+		const header =
+			`# Pi bridged MCP tool parameters\n\nFor lazy-loaded tools on MCP server${groups.length === 1 ? "" : "s"} ${servers}, pass these exact \`Arguments\` shapes to \`call_mcp_tool\`:`;
+		const entries = groups.flatMap((group) => group.tools.map((tool, index) => ({
+			tool,
+			heading: index === 0 ? `## ${group.server}` : undefined,
+			path: group.path,
+		})));
+		const lines = [header];
+		let bytes = Buffer.byteLength(header, "utf8");
+		let listed = 0;
+		let truncatedAt: number | undefined;
+		for (let index = 0; index < entries.length; index++) {
+			const entry = entries[index]!;
+			const toolLine = `- ${entry.tool.mcpName}: ${formatCompactSchema(entry.tool.inputSchema)}`;
+			const addition = `${entry.heading !== undefined ? `${entry.heading}\n` : ""}${toolLine}`;
+			const additionBytes = Buffer.byteLength(addition, "utf8") + 1;
+			const remainingAfter = entries.length - index - 1;
+			const nextTrailer = remainingAfter > 0
+				? `\n${summaryTrailer(entries.slice(index + 1), remainingAfter)}`
+				: "";
+			if (bytes + additionBytes + Buffer.byteLength(nextTrailer, "utf8") > maxBytes) {
+				if (listed === 0) return "";
+				truncatedAt = index;
+				break;
+			}
+			if (entry.heading !== undefined) lines.push(entry.heading);
+			lines.push(toolLine);
+			bytes += additionBytes;
+			listed++;
+		}
+		if (truncatedAt !== undefined) {
+			const omitted = entries.length - truncatedAt;
+			lines.push(summaryTrailer(entries.slice(truncatedAt), omitted));
+		}
+		return lines.join("\n");
+	}
+
+	/** Starts the loopback server and returns both descriptors: eager pi-bridge plus lazy pi-ext when it has tools. */
+	async startAll(): Promise<AcpMcpServer[]> {
+		if (this.empty) return [];
+		try {
+			if (!this.server || !this.url || !this.extraUrl) {
+				if (!this.server) {
+					this.server = createServer((request, response) => {
+						void this.handle(request, response).catch(() => {
+							if (!response.headersSent) response.writeHead(500, { "content-type": "application/json" });
+							response.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "MCP bridge error" } }));
+						});
+					});
+					this.server.maxConnections = 64;
+					await new Promise<void>((resolve, reject) => {
+						this.server?.once("error", reject);
+						this.server?.listen(0, "127.0.0.1", resolve);
+					});
+				}
+				const address = this.server.address();
+				if (!address || typeof address === "string") throw new AntigravityAcpError("spawn", "MCP bridge failed to bind");
+				const base = `http://127.0.0.1:${address.port}`;
+				this.url = `${base}/mcp`;
+				this.extraUrl = `${base}/mcp-ext`;
+			}
+			const servers: AcpMcpServer[] = [this.descriptor()];
+			if (this.extraTools.length > 0) servers.push(this.extraDescriptor());
+			return servers;
+		} catch (error) {
+			await this.close().catch(() => undefined);
+			throw error;
+		}
+	}
+
+	/** Primary eager pi-bridge descriptor; backward-compatible for callers that only need the eager server. */
 	async start(): Promise<AcpMcpServer | undefined> {
-		if (this.empty) return undefined;
-		if (this.server && this.url) return this.descriptor();
-		this.server = createServer((request, response) => {
-			void this.handle(request, response).catch(() => {
-				if (!response.headersSent) response.writeHead(500, { "content-type": "application/json" });
-				response.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "MCP bridge error" } }));
-			});
-		});
-		this.server.maxConnections = 64;
-		await new Promise<void>((resolve, reject) => {
-			this.server?.once("error", reject);
-			this.server?.listen(0, "127.0.0.1", resolve);
-		});
-		const address = this.server.address();
-		if (!address || typeof address === "string") throw new AntigravityAcpError("spawn", "MCP bridge failed to bind");
-		this.url = `http://127.0.0.1:${address.port}/mcp`;
-		return this.descriptor();
+		const servers = await this.startAll();
+		return servers[0];
 	}
 
 	async close(): Promise<void> {
 		const server = this.server;
 		this.server = undefined;
 		this.url = undefined;
+		this.extraUrl = undefined;
 		if (!server) return;
 		await new Promise<void>((resolve) => {
 			server.close(() => resolve());
@@ -174,8 +248,19 @@ export class PiMcpBridge {
 		};
 	}
 
+	private extraDescriptor(): AcpMcpServer {
+		if (!this.extraUrl) throw new AntigravityAcpError("spawn", "MCP bridge is not listening");
+		return {
+			type: "http",
+			name: "pi-ext",
+			url: this.extraUrl,
+			headers: [{ name: "Authorization", value: `Bearer ${this.token}` }],
+		};
+	}
+
 	private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-		if (request.url !== "/mcp" || request.method !== "POST") {
+		const route = request.url === "/mcp" ? "eager" : request.url === "/mcp-ext" ? "extra" : undefined;
+		if (!route || request.method !== "POST") {
 			response.writeHead(405).end();
 			return;
 		}
@@ -184,13 +269,15 @@ export class PiMcpBridge {
 			return;
 		}
 		const body = await readJson(request);
+		const byName = route === "eager" ? this.eagerByName : this.extraByName;
+		const listing = route === "eager" ? this.eagerListing : this.extraListing;
 		const protocol = new Server(
 			{ name: "pi-antigravity-acp-tools", version: PACKAGE_VERSION },
 			{ capabilities: { tools: {} } },
 		);
-		protocol.setRequestHandler(ListToolsRequestSchema, () => this.listedToolsResponse);
+		protocol.setRequestHandler(ListToolsRequestSchema, () => listing);
 		protocol.setRequestHandler(CallToolRequestSchema, async (call, extra) => {
-			const tool = this.toolsByName.get(call.params.name);
+			const tool = byName.get(call.params.name);
 			if (!tool) return toolError("Unknown or inactive Pi tool");
 			const args = call.params.arguments ?? {};
 			try {
@@ -282,7 +369,10 @@ function projectTools(tools: readonly Tool[], omissions: ToolOmission[]): Bridge
 	const names = new Set<string>();
 	for (const tool of tools) {
 		if (tool.name === PERMISSION_TOOL_NAME || tool.name === QUESTION_TOOL_NAME) continue;
-		const mcpName = `pi_${tool.name}`.replace(/[^a-zA-Z0-9_-]/gu, "_").slice(0, 64);
+		const raw = `pi_${tool.name}`.replace(/[^a-zA-Z0-9_-]/gu, "_");
+		const mcpName = raw.length <= MAX_MCP_TOOL_NAME_LENGTH
+			? raw
+			: `${raw.slice(0, MAX_MCP_TOOL_NAME_LENGTH - 9)}_${createHash("sha256").update(raw).digest("hex").slice(0, 8)}`;
 		if (!mcpName || names.has(mcpName)) {
 			omissions.push({ name: tool.name, reason: "duplicate or invalid projected name" });
 			continue;
@@ -303,6 +393,77 @@ function projectTools(tools: readonly Tool[], omissions: ToolOmission[]): Bridge
 		});
 	}
 	return output;
+}
+
+function listingFor(tools: BridgeTool[]): BridgeToolListing {
+	return {
+		tools: tools.map((tool) => ({
+			name: tool.mcpName,
+			description: tool.description,
+			inputSchema: tool.inputSchema as { type: "object"; properties?: Record<string, object> },
+		})),
+	};
+}
+
+function projectedToolBytes(tool: BridgeTool): number {
+	return Buffer.byteLength(
+		JSON.stringify({ name: tool.mcpName, description: tool.description, inputSchema: tool.inputSchema }),
+		"utf8",
+	);
+}
+
+function summaryTrailer(entries: Array<{ path: string }>, omitted: number): string {
+	const paths = [...new Set(entries.map((entry) => entry.path))];
+	return `- ... (+${omitted} more ${omitted === 1 ? "tool" : "tools"}; inspect ${paths.join(" / ")})`;
+}
+
+function toolPriority(piName: string, isBuiltinTool?: (name: string) => boolean): number {
+	if (isBuiltinTool?.(piName) === true) return 0;
+	if (piName === "todo" || piName.startsWith("ask_user_")) return 1;
+	if (!piName.startsWith("mcp__")) return 2;
+	return 3;
+}
+
+function packTools(
+	tools: BridgeTool[],
+	budget: number,
+	isBuiltinTool?: (name: string) => boolean,
+): { eager: BridgeTool[]; selected: Set<BridgeTool>; overflow: BridgeTool[] } {
+	const total = tools.reduce((sum, tool) => sum + projectedToolBytes(tool), 0);
+	if (total <= budget) {
+		return { eager: tools, selected: new Set(tools), overflow: [] };
+	}
+	const ordered = tools
+		.map((tool, index) => ({ tool, index }))
+		.sort((left, right) => {
+			const priority = toolPriority(left.tool.piName, isBuiltinTool) - toolPriority(right.tool.piName, isBuiltinTool);
+			return priority !== 0 ? priority : left.index - right.index;
+		})
+		.map(({ tool }) => tool);
+	let used = 0;
+	const eager: BridgeTool[] = [];
+	const overflow: BridgeTool[] = [];
+	for (const tool of ordered) {
+		const size = projectedToolBytes(tool);
+		if (used + size <= budget) {
+			eager.push(tool);
+			used += size;
+		} else {
+			overflow.push(tool);
+		}
+	}
+	return { eager, selected: new Set(eager), overflow };
+}
+
+function partitionTools(
+	tools: BridgeTool[],
+	isBuiltinTool?: (name: string) => boolean,
+): { eager: BridgeTool[]; extra: BridgeTool[] } {
+	const packed = packTools(tools, EAGER_BRIDGE_BUDGET_BYTES, isBuiltinTool);
+	return {
+		eager: packed.eager,
+		extra: tools.filter((tool) => !packed.selected.has(tool)),
+	};
 }
 
 async function readJson(request: IncomingMessage): Promise<unknown> {

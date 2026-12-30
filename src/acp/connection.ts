@@ -53,6 +53,21 @@ export interface AntigravityConnectionOptions extends AntigravityProcessOptions 
 	maxFrameBytes?: number;
 }
 
+function supportsEagerMcp(version = ""): boolean {
+	const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version);
+	if (!match || match[4]?.split(".").some((part) => /^0\d+$/.test(part))) return false;
+	const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3]);
+	if (major !== 1) return major > 1;
+	if (minor !== 5) return minor > 5;
+	return patch > 26 || (patch === 26 && !match[4]);
+}
+
+export function sessionFeatures(info: InitializeResponse, servers: McpServer[]) {
+	return {
+		eager: supportsEagerMcp(info.agentInfo?.version) && servers.some((server) => server.name === "pi-bridge"),
+	};
+}
+
 export class AntigravityAcpConnection {
 	readonly process: AntigravityProcess;
 	readonly initialized: Promise<InitializeResponse>;
@@ -219,15 +234,23 @@ export class AntigravityAcpConnection {
 		);
 	}
 
+	private sessionMetadata(info: InitializeResponse, servers: McpServer[]) {
+		const { eager } = sessionFeatures(info, servers);
+		return { antigravity: {
+			...this.sessionToolMetadata.antigravity,
+			...(eager ? { eagerMcpServers: ["pi-bridge"] } : {}),
+		} };
+	}
+
 	async newSession(
 		cwd: string,
 		signal?: AbortSignal,
 		mcpServers: McpServer[] = [],
 	): Promise<AcpNewSessionResponse> {
-		await this.initialize();
+		const info = await this.initialize(signal);
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionMetadata(info, mcpServers) }),
 				this.operationTimeoutMs,
 				"session/new",
 			),
@@ -247,10 +270,10 @@ export class AntigravityAcpConnection {
 		mcpServers: McpServer[] = [],
 		signal?: AbortSignal,
 	): Promise<SessionState> {
-		await this.initialize();
+		const info = await this.initialize(signal);
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionMetadata(info, mcpServers) }),
 				this.operationTimeoutMs,
 				"session/load",
 			),
@@ -265,10 +288,10 @@ export class AntigravityAcpConnection {
 		mcpServers: McpServer[] = [],
 		signal?: AbortSignal,
 	): Promise<SessionState> {
-		await this.initialize();
+		const info = await this.initialize(signal);
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionMetadata(info, mcpServers) }),
 				this.operationTimeoutMs,
 				"session/resume",
 			),
