@@ -699,6 +699,36 @@ export class AntigravityRuntime {
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
 					binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
 				} else {
+					await this.syncModel(binding, acpModelId, options.signal);
+					this.assertSessionEpoch(key, epoch, sessionEpoch);
+					if (options.signal?.aborted) {
+						await this.invalidateBinding(binding);
+						throw abortError();
+					}
+					if (
+						binding.turnCompletion !== completion ||
+						isConnectionDead(binding.connection) ||
+						binding.abortRequested ||
+						binding.mode !== this.permissionMode ||
+						this.confirmedMode(binding) !== this.permissionMode ||
+						binding.permission !== permission ||
+						binding.pendingTools.size !== results.length ||
+						results.some(({ pending }) => binding.pendingTools.get(pending.invocation.id) !== pending)
+					) {
+						const modeChanged = binding.mode !== this.permissionMode;
+						const modeDrifted = !modeChanged && this.confirmedMode(binding) !== this.permissionMode;
+						await this.invalidateBinding(binding);
+						throw new AntigravityAcpError(
+							"protocol",
+							modeChanged
+								? "Permission mode changed before prompting; retry the turn"
+								: modeDrifted
+									? "Antigravity changed the permission mode unexpectedly; session closed"
+									: permission
+										? "Antigravity ACP permission continuation ended before resuming"
+										: "Antigravity ACP tool continuation ended before resuming",
+						);
+					}
 					binding.writer = writer;
 					this.touchBinding(binding);
 					this.noteContinuationDrift(binding, context, parkedStart);
@@ -762,17 +792,8 @@ export class AntigravityRuntime {
 					binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
 				}
 				binding.writer = writer;
-				if (binding.modelId !== acpModelId) {
-					try {
-						await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
-						binding.modelId = acpModelId;
-					} catch (error) {
-						// A split selection can change the base before effort fails. Neither
-						// the warm cache nor its saved session is trustworthy after failure.
-						await this.invalidateBinding(binding);
-						throw error;
-					}
-				}
+				await this.syncModel(binding, acpModelId, options.signal);
+				this.assertSessionEpoch(key, epoch, sessionEpoch);
 
 				const fresh = binding.messageCount === 0;
 				let unseenStart = binding.messageCount;
@@ -1424,6 +1445,19 @@ export class AntigravityRuntime {
 			binding.needsReconstruction = true;
 			if (prefixDrifted) binding.staleContextUsage = true;
 			if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
+		}
+	}
+
+	private async syncModel(binding: Binding, acpModelId: string, signal?: AbortSignal): Promise<void> {
+		if (binding.modelId === acpModelId) return;
+		try {
+			await binding.connection.setModel(binding.session.sessionId, acpModelId, signal);
+			binding.modelId = acpModelId;
+		} catch (error) {
+			// A split selection can change the base before effort fails. Neither
+			// the warm cache nor its saved session is trustworthy after failure.
+			await this.invalidateBinding(binding);
+			throw error;
 		}
 	}
 

@@ -9,11 +9,11 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const scenario = process.argv[2];
-const modern = scenario?.startsWith("config-options") || scenario === "effort-selector" || scenario === "legacy-set-model";
+const modern = scenario?.startsWith("config-options") || scenario?.startsWith("effort-selector") || scenario === "legacy-set-model";
 // The real 1.4.x server takes only base model ids on its `model` selector and
 // silently ignores an effort-qualified id; these scenarios model that.
-const qualifiedModelRejected = scenario === "effort-selector" || scenario === "legacy-set-model";
-const effortSelector = scenario === "effort-selector";
+const qualifiedModelRejected = scenario?.startsWith("effort-selector") || scenario === "legacy-set-model";
+const effortSelector = scenario?.startsWith("effort-selector") ?? false;
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 let model = "auto";
 // Prompts per session that carried a `quota until` request.
@@ -74,7 +74,7 @@ for await (const line of rl) {
 	}
 	const { id, method, params } = message;
 	if (process.env.FAKE_AGENT_LOG_FILE && method) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
-		JSON.stringify({ method, ...(["initialize", "session/new", "session/load", "session/resume"].includes(method) ? { params } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, mode, sessionId: params.sessionId, pid: process.pid } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}), ...(method === "session/new" ? { cwd: params.cwd } : {}) }) + "\n");
+		JSON.stringify({ method, ...(["initialize", "session/new", "session/load", "session/resume"].includes(method) ? { params } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, mode, sessionId: params.sessionId, pid: process.pid } : {}), ...(method === "session/set_config_option" ? { configId: params.configId, value: params.value } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}), ...(method === "session/new" ? { cwd: params.cwd } : {}) }) + "\n");
 	if (id === "question-1" && method === undefined) {
 		if (elicitationPromptId === undefined) continue;
 		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
@@ -255,7 +255,26 @@ for await (const line of rl) {
 	} else if (method === "session/set_config_option") {
 		if (params.configId === "model-selector") {
 			if (!qualifiedModelRejected || ["auto", "gemini-test"].includes(params.value)) model = params.value;
-		} else if (params.configId === "thinking-level-selector") effort = params.value;
+		} else if (params.configId === "thinking-level-selector") {
+			if (scenario === "effort-selector-reject-low" && params.value === "low") {
+				send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Effort rejected" } });
+				continue;
+			}
+			if (scenario === "effort-selector-slow-low" && params.value === "low") {
+				continue;
+			}
+			if (scenario === "effort-selector-end-prompt-on-low" && params.value === "low") {
+				if (bridgePromptId !== undefined) {
+					const endedId = bridgePromptId;
+					bridgePromptId = undefined;
+					send({ jsonrpc: "2.0", id: endedId, result: { stopReason: "end_turn" } });
+				}
+				effort = params.value;
+				setTimeout(() => send({ jsonrpc: "2.0", id, result: { configOptions: sessionConfigOptions() } }), 30);
+				continue;
+			}
+			effort = params.value;
+		}
 		else if (params.configId === "permission-selector") {
 			if (scenario !== "config-options-ignored-mode") {
 				mode = params.value;
@@ -457,7 +476,7 @@ for await (const line of rl) {
 				if (text.includes("bridge delayed")) await new Promise((resolve) => setTimeout(resolve, 500));
 				if (bridgePromptId !== id) return;
 				if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
-					JSON.stringify({ method: "bridge/continue" }) + "\n");
+					JSON.stringify({ method: "bridge/continue", effort }) + "\n");
 				bridgePromptId = undefined;
 				if (reportUsage) usageUpdate(1800);
 				send({
